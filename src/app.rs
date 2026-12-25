@@ -244,7 +244,8 @@ define_class!(
             let Some(identity) = self.ivars().pending_hide_identity.borrow_mut().take() else {
                 return;
             };
-            self.set_apps_hidden(mtm, &[(identity, true)]);
+            // Force a true->false re-transition if the plist already says false while the icon is still visible!
+            self.set_apps_hidden_opts(mtm, &[(identity, true)], true);
         }
 
         #[unsafe(method(onPostChangeAxRefreshTimer:))]
@@ -605,6 +606,15 @@ impl FeatherBarController {
 
     /// Batch-update `(AppIdentity, hide)` via macOS 27 Native Hiding and immediately redraw (0ms sleep!).
     fn set_apps_hidden(&self, mtm: MainThreadMarker, updates: &[(AppIdentity, bool)]) {
+        self.set_apps_hidden_opts(mtm, updates, false);
+    }
+
+    fn set_apps_hidden_opts(
+        &self,
+        mtm: MainThreadMarker,
+        updates: &[(AppIdentity, bool)],
+        force_retransition: bool,
+    ) {
         // Optimistically remove any newly-hidden apps from cached drag targets immediately
         // so their pre-animation slot can never be re-grabbed during MenuBarAgent's slide-out.
         let hiding_ids: Vec<AppIdentity> = updates
@@ -622,7 +632,7 @@ impl FeatherBarController {
             .ivars()
             .native_hider
             .borrow_mut()
-            .set_apps_allowed(&native_updates);
+            .set_apps_allowed_opts(&native_updates, force_retransition);
 
         match res {
             Ok(batch_res) => {

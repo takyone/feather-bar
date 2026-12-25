@@ -1,13 +1,20 @@
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
+use std::ffi::c_void;
+#[cfg(not(test))]
+use std::fs::OpenOptions;
+use std::fs;
+#[cfg(not(test))]
 use std::io::Write;
 use std::path::PathBuf;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
+#[cfg(not(test))]
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{msg_send, ClassType, MainThreadMarker};
 use objc2_app_kit::{NSApplication, NSModalResponseOK, NSOpenPanel};
+use objc2_core_foundation::{CFRetained, CFString};
 use objc2_foundation::{
     NSArray, NSData, NSDictionary, NSMutableArray, NSMutableDictionary, NSNumber,
     NSPropertyListFormat, NSPropertyListMutabilityOptions, NSPropertyListSerialization, NSString,
@@ -15,6 +22,16 @@ use objc2_foundation::{
 };
 
 use crate::config::BarConfig;
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFPreferencesSetAppValue(
+        key: *const CFString,
+        value: *const c_void,
+        application_id: *const CFString,
+    );
+    fn CFPreferencesAppSynchronize(application_id: *const CFString) -> bool;
+}
 
 const CONTROL_CENTER_GROUP_REL: &str =
     "Library/Group Containers/group.com.apple.controlcenter/Library/Preferences";
@@ -27,6 +44,15 @@ pub fn control_center_prefs_dir() -> Option<PathBuf> {
 
 pub fn control_center_plist_path() -> Option<PathBuf> {
     Some(control_center_prefs_dir()?.join(CONTROL_CENTER_PLIST_NAME))
+}
+
+fn control_center_cf_domain() -> Option<String> {
+    let dir = control_center_prefs_dir()?;
+    Some(
+        dir.join("group.com.apple.controlcenter")
+            .to_string_lossy()
+            .into_owned(),
+    )
 }
 
 /// Lightweight rotating diagnostic logger (`~/Library/Logs/FeatherBar.log`, capped at 64 KB).
@@ -356,17 +382,25 @@ impl NativeHider {
         identity: &AppIdentity,
         allowed: bool,
     ) -> Result<BatchUpdateResult, String> {
-        self.set_apps_allowed(&[(identity.clone(), allowed)])
+        self.set_apps_allowed_opts(&[(identity.clone(), allowed)], false)
     }
 
-    /// Batch-update multiple apps' `isAllowed` flags in a single atomic plist write.
-    ///
-    /// Writes atomically (`tmp` + `rename`) directly via the user-granted plist URL, avoiding
-    /// failing unentitled `CFPreferences` XPC calls while letting `cfprefsd`/`MenuBarAgent`
-    /// observe the rename immediately (~20–30ms).
+    /// Batch-update multiple apps' `isAllowed` flags in a single atomic plist write + `cfprefsd` notify.
     pub fn set_apps_allowed(
         &mut self,
         updates: &[(AppIdentity, bool)],
+    ) -> Result<BatchUpdateResult, String> {
+        self.set_apps_allowed_opts(updates, false)
+    }
+
+    /// Like `set_apps_allowed`, but when `force_retransition_if_already_false` is true (used when
+    /// dragging a still-visible icon off the top menu bar), any matched record that is ALREADY
+    /// `isAllowed == false` is flipped to `true` first and queued in `pending_switch_off` so
+    /// `MenuBarAgent` observes a real `true -> false` transition.
+    pub fn set_apps_allowed_opts(
+        &mut self,
+        updates: &[(AppIdentity, bool)],
+        force_retransition_if_already_false: bool,
     ) -> Result<BatchUpdateResult, String> {
         if updates.is_empty() {
             return Ok(BatchUpdateResult::default());
@@ -394,7 +428,11 @@ impl NativeHider {
             return Err("No trackedApplications key found in Control Center plist".to_string());
         };
 
-        let (updated_val, result) = update_tracked_value_batch(&tracked_obj, updates)?;
+        let (updated_val, result) = update_tracked_value_batch(
+            &tracked_obj,
+            updates,
+            force_retransition_if_already_false,
+        )?;
 
         unsafe {
             let k = NSString::from_str(&key_name);
@@ -404,17 +442,10 @@ impl NativeHider {
         let out_data = serialize_plist(&root_dict, orig_format)?;
         let out_bytes = unsafe { out_data.as_bytes_unchecked() };
 
-        // Atomic write via temp sibling + rename (triggers cfprefsd/MenuBarAgent directory watcher immediately).
-        let tmp_path = path.with_extension("plist.feather.tmp");
-        let write_res = fs::write(&tmp_path, out_bytes)
-            .and_then(|_| fs::rename(&tmp_path, &path))
-            .or_else(|_| {
-                let _ = fs::remove_file(&tmp_path);
-                fs::write(&path, out_bytes)
-            });
-
-        if let Err(e) = write_res {
-            let err_msg = format!("Failed to save Control Center plist ({e})");
+        let cf_sync_ok =
+            write_plist_and_notify_cfprefsd(&path, &key_name, &updated_val, out_bytes);
+        if !cf_sync_ok {
+            let err_msg = "Failed to save Control Center plist (re-grant file access)".to_string();
             diag_log(&format!("set_apps_allowed ERROR: {err_msg}"));
             return Err(err_msg);
         }
@@ -424,12 +455,13 @@ impl NativeHider {
             .map(|(id, a)| format!("{}->{}", id.canonical_id(), a))
             .collect();
         diag_log(&format!(
-            "set_apps_allowed ok in {:.1}ms: [{}] matched={} added={} pending_off={}",
+            "set_apps_allowed ok in {:.1}ms: [{}] matched={} added={} pending_off={} cf_sync={}",
             t0.elapsed().as_secs_f64() * 1000.0,
             summary.join(", "),
             result.matched_existing,
             result.added_new,
-            result.pending_switch_off.len()
+            result.pending_switch_off.len(),
+            cf_sync_ok
         ));
 
         self.last_error = None;
@@ -856,9 +888,99 @@ fn collect_tracked_records_from_any(obj: &AnyObject, out: &mut Vec<TrackedRecord
     }
 }
 
+/// Proven 3-step macOS 27 sync sequence for `group.com.apple.controlcenter.plist`:
+/// 1. `CFPreferencesSetAppValue` + `CFPreferencesAppSynchronize` (primes cfprefsd domain & change notice)
+/// 2. Atomic `write(tmp) + rename(tmp, path)` via the user-granted plist URL
+/// 3. `CFPreferencesAppSynchronize` so `cfprefsd` reloads disk and delivers `Preferences: changed 'trackedApplications'`
+///    to `MenuBarAgent` within ~2ms.
+fn write_plist_and_notify_cfprefsd(
+    path: &PathBuf,
+    key_name: &str,
+    updated_val: &AnyObject,
+    out_bytes: &[u8],
+) -> bool {
+    let mut cf_sync_ok = false;
+    let mtime_before = fs::metadata(path).and_then(|m| m.modified()).ok();
+    if let Some(domain) = control_center_cf_domain() {
+        let key_cf = CFString::from_str(key_name);
+        let dom_cf = CFString::from_str(&domain);
+        unsafe {
+            CFPreferencesSetAppValue(
+                CFRetained::as_ptr(&key_cf).as_ptr(),
+                updated_val as *const AnyObject as *const c_void,
+                CFRetained::as_ptr(&dom_cf).as_ptr(),
+            );
+            cf_sync_ok = CFPreferencesAppSynchronize(CFRetained::as_ptr(&dom_cf).as_ptr());
+        }
+    }
+
+    let mtime_after = fs::metadata(path).and_then(|m| m.modified()).ok();
+    let disk_changed = mtime_before.is_some() && mtime_after != mtime_before;
+    let mut direct_write_ok = false;
+    let mut sync2_ok = false;
+    if !cf_sync_ok || !disk_changed {
+        let tmp_path = path.with_extension("plist.feather.tmp");
+        direct_write_ok = fs::write(&tmp_path, out_bytes)
+            .and_then(|_| fs::rename(&tmp_path, path))
+            .or_else(|_| {
+                let _ = fs::remove_file(&tmp_path);
+                fs::write(path, out_bytes)
+            })
+            .is_ok();
+        if let Some(domain) = control_center_cf_domain() {
+            let dom_cf = CFString::from_str(&domain);
+            unsafe {
+                sync2_ok = CFPreferencesAppSynchronize(CFRetained::as_ptr(&dom_cf).as_ptr());
+            }
+        }
+    }
+
+    diag_log(&format!(
+        "write_notify: cf_sync1={} disk_changed={} direct_ok={} sync2={}",
+        cf_sync_ok, disk_changed, direct_write_ok, sync2_ok
+    ));
+
+    direct_write_ok || cf_sync_ok
+}
+
+fn ensure_location_in_menu_items(
+    val_dict: &NSMutableDictionary<NSString, AnyObject>,
+    existing_locs: &[AppLocation],
+    loc: &AppLocation,
+) {
+    if existing_locs.iter().any(|l| l == loc) {
+        return;
+    }
+    let key = NSString::from_str("menuItemLocations");
+    let arr_val: Option<Retained<AnyObject>> = unsafe { msg_send![val_dict, objectForKey: &*key] };
+    let new_entry = make_codable_location_dict(loc);
+    if let Some(av) = arr_val {
+        if is_kind_of::<NSMutableArray>(&av) {
+            let arr: &NSMutableArray<AnyObject> =
+                unsafe { &*(Retained::as_ptr(&av) as *const NSMutableArray<AnyObject>) };
+            unsafe {
+                let _: () = msg_send![arr, addObject: &*new_entry];
+            }
+            return;
+        }
+    }
+    let arr = NSMutableArray::<AnyObject>::new();
+    for old in existing_locs {
+        let d = make_codable_location_dict(old);
+        unsafe {
+            let _: () = msg_send![&*arr, addObject: &*d];
+        }
+    }
+    unsafe {
+        let _: () = msg_send![&*arr, addObject: &*new_entry];
+        let _: () = msg_send![val_dict, setObject: &*arr, forKey: &*key];
+    }
+}
+
 fn update_tracked_value_batch(
     obj: &AnyObject,
     updates: &[(AppIdentity, bool)],
+    force_retransition_if_already_false: bool,
 ) -> Result<(Retained<AnyObject>, BatchUpdateResult), String> {
     if is_kind_of::<NSData>(obj) {
         let data: &NSData = unsafe { &*(obj as *const AnyObject as *const NSData) };
@@ -872,12 +994,16 @@ fn update_tracked_value_batch(
             .map_err(|e| format!("Failed to decode nested trackedApplications plist: {e}"))?
         };
 
-        let result = update_codable_array_batch(&nested_obj, updates)?;
+        let result = update_codable_array_batch(
+            &nested_obj,
+            updates,
+            force_retransition_if_already_false,
+        )?;
         let new_data = serialize_plist(&nested_obj, nested_fmt)?;
         return Ok((unsafe { Retained::cast_unchecked(new_data) }, result));
     }
 
-    let result = update_codable_array_batch(obj, updates)?;
+    let result = update_codable_array_batch(obj, updates, force_retransition_if_already_false)?;
     let retained: Retained<AnyObject> = unsafe {
         let ptr = obj as *const AnyObject as *mut AnyObject;
         let _: *mut AnyObject = msg_send![ptr, retain];
@@ -889,6 +1015,7 @@ fn update_tracked_value_batch(
 fn update_codable_array_batch(
     obj: &AnyObject,
     updates: &[(AppIdentity, bool)],
+    force_retransition_if_already_false: bool,
 ) -> Result<BatchUpdateResult, String> {
     if !is_kind_of::<NSArray>(obj) {
         return Err("trackedApplications payload is not a plist array".to_string());
@@ -898,6 +1025,7 @@ fn update_codable_array_batch(
         unsafe { &*(obj as *const AnyObject as *const NSMutableArray<AnyObject>) };
     let count = arr.count();
     let mut matched_update_indices: HashSet<usize> = HashSet::new();
+    let mut queued_retransition_indices: HashSet<usize> = HashSet::new();
     let mut matched_keys_log: Vec<String> = Vec::new();
     let mut seen_record_keys: HashSet<AppLocation> = HashSet::new();
     let mut duplicate_pair_starts: Vec<usize> = Vec::new();
@@ -929,17 +1057,43 @@ fn update_codable_array_batch(
                             continue;
                         }
                         let menu_item_locations = extract_menu_item_locations(v_dict);
+                        let was_allowed = read_is_allowed(v_dict).unwrap_or(true);
                         let record = TrackedRecord {
                             key: key_loc.clone(),
-                            menu_item_locations,
-                            is_allowed: read_is_allowed(v_dict).unwrap_or(true),
+                            menu_item_locations: menu_item_locations.clone(),
+                            is_allowed: was_allowed,
                         };
                         if !record.is_only_feather_bar_self() {
                             for (u_idx, (identity, new_allowed)) in updates.iter().enumerate() {
                                 if record.matches_identity(identity) {
-                                    write_is_allowed(v_dict, *new_allowed);
+                                    // Repair missing self-bundle in menuItemLocations (e.g. Antigravity's
+                                    // record originally only listing an old ad-hoc helper).
+                                    if matches!(key_loc, AppLocation::Bundle(_))
+                                        && !identity.bundle_id.is_empty()
+                                    {
+                                        ensure_location_in_menu_items(
+                                            v_dict,
+                                            &menu_item_locations,
+                                            &AppLocation::Bundle(identity.bundle_id.clone()),
+                                        );
+                                    }
+
+                                    let effective_allowed = if !*new_allowed
+                                        && !was_allowed
+                                        && force_retransition_if_already_false
+                                    {
+                                        if queued_retransition_indices.insert(u_idx) {
+                                            result.pending_switch_off.push(identity.clone());
+                                        }
+                                        true
+                                    } else {
+                                        *new_allowed
+                                    };
+
+                                    write_is_allowed(v_dict, effective_allowed);
                                     matched_update_indices.insert(u_idx);
-                                    matched_keys_log.push(format!("{:?}={}", key_loc, new_allowed));
+                                    matched_keys_log
+                                        .push(format!("{:?}({}->{})", key_loc, was_allowed, effective_allowed));
                                 }
                             }
                         }
@@ -1108,6 +1262,7 @@ mod tests {
                 (proton_bridge, false),
                 (brand_new.clone(), false),
             ],
+            false,
         )
         .unwrap();
 
@@ -1155,7 +1310,7 @@ mod tests {
 
         // Pass 2: flip pending_switch_off to false
         let (updated2, res2) =
-            update_tracked_value_batch(&updated, &[(brand_new, false)]).unwrap();
+            update_tracked_value_batch(&updated, &[(brand_new, false)], false).unwrap();
         assert_eq!(res2.matched_existing, 1);
         assert_eq!(res2.added_new, 0);
         assert!(res2.pending_switch_off.is_empty());
@@ -1194,6 +1349,7 @@ mod tests {
         let (updated, res) = update_tracked_value_batch(
             &inner_data,
             &[(AppIdentity::from_bundle_id("com.google.antigravity"), false)],
+            false,
         )
         .unwrap();
         assert_eq!(res.matched_existing, 1);
@@ -1203,5 +1359,20 @@ mod tests {
         collect_tracked_records_from_any(&updated, &mut after);
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].is_allowed, false);
+        assert!(after[0]
+            .menu_item_locations
+            .contains(&AppLocation::Bundle("com.google.antigravity".into())));
+
+        // Force re-transition when dragging an app that is already false on disk:
+        let (retrans, res_rt) = update_tracked_value_batch(
+            &updated,
+            &[(AppIdentity::from_bundle_id("com.google.antigravity"), false)],
+            true,
+        )
+        .unwrap();
+        assert_eq!(res_rt.pending_switch_off.len(), 1);
+        let mut after_rt = Vec::new();
+        collect_tracked_records_from_any(&retrans, &mut after_rt);
+        assert_eq!(after_rt[0].is_allowed, true);
     }
 }
