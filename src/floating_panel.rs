@@ -371,10 +371,10 @@ impl FloatingBarPanel {
         effect_view.setWantsLayer(true);
 
         if let Some(layer) = effect_view.layer() {
-            layer.setCornerRadius(16.0);
+            layer.setCornerRadius(18.0);
             layer.setMasksToBounds(true);
-            layer.setBorderWidth(0.9);
-            let border = NSColor::colorWithCalibratedWhite_alpha(1.0, 0.22).CGColor();
+            layer.setBorderWidth(0.75);
+            let border = NSColor::colorWithCalibratedWhite_alpha(1.0, 0.18).CGColor();
             layer.setBorderColor(Some(&border));
         }
 
@@ -414,8 +414,8 @@ impl FloatingBarPanel {
                     NSColor::colorWithSRGBRed_green_blue_alpha(0.24, 0.92, 0.66, 0.95).CGColor();
                 layer.setBorderColor(Some(&border));
             } else {
-                layer.setBorderWidth(0.9);
-                let border = NSColor::colorWithCalibratedWhite_alpha(1.0, 0.22).CGColor();
+                layer.setBorderWidth(0.75);
+                let border = NSColor::colorWithCalibratedWhite_alpha(1.0, 0.18).CGColor();
                 layer.setBorderColor(Some(&border));
             }
             CATransaction::commit();

@@ -7,9 +7,10 @@ use objc2::rc::{Retained, Weak};
 use objc2::runtime::AnyObject;
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSButton, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventMask,
-    NSEventModifierFlags, NSEventType, NSImage, NSMenu, NSMenuItem, NSScreen,
-    NSSquareStatusItemLength, NSStatusBar, NSStatusItem,
+    NSApplication, NSBezierPath, NSButton, NSColor, NSCompositingOperation,
+    NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventMask, NSEventModifierFlags,
+    NSEventType, NSGraphicsContext, NSImage, NSLineCapStyle, NSLineJoinStyle, NSMenu, NSMenuItem,
+    NSScreen, NSSquareStatusItemLength, NSStatusBar, NSStatusItem,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSDate, NSObject, NSObjectProtocol, NSRunLoop, NSString, NSTimer};
@@ -572,22 +573,9 @@ impl FeatherBarController {
     fn update_toggle_icon(&self, mtm: MainThreadMarker) {
         let open = self.ivars().is_open.get();
         if let Some(button) = self.ivars().toggle_item.button(mtm) {
-            let symbol = if open {
-                "line.3.horizontal.decrease.circle.fill"
-            } else {
-                "line.3.horizontal.decrease.circle"
-            };
-            if let Some(img) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                &NSString::from_str(symbol),
-                Some(&NSString::from_str("FeatherBar")),
-            ) {
-                img.setTemplate(true);
-                button.setImage(Some(&img));
-                button.setTitle(&NSString::from_str(""));
-            } else {
-                button.setImage(None);
-                button.setTitle(&NSString::from_str(if open { "●" } else { "○" }));
-            }
+            let img = make_feather_menubar_icon(open);
+            button.setImage(Some(&img));
+            button.setTitle(&NSString::from_str(""));
         }
     }
 
@@ -1210,4 +1198,89 @@ impl FeatherBarController {
         }
         self.ivars().toggle_item.setMenu(None);
     }
+}
+
+/// Custom Retina-crisp macOS template vector icon for FeatherBar:
+/// - Closed (`filled = false`): airy geometric feather quill outline
+/// - Open   (`filled = true`):  solid silhouette with negative-space center rachis
+fn make_feather_menubar_icon(filled: bool) -> Retained<NSImage> {
+    let size = CGSize::new(18.0, 18.0);
+    let handler = RcBlock::new(move |_dst: CGRect| -> objc2::runtime::Bool {
+        let body = NSBezierPath::bezierPath();
+        body.moveToPoint(CGPoint::new(4.3, 4.5));
+        body.curveToPoint_controlPoint1_controlPoint2(
+            CGPoint::new(9.8, 14.0),
+            CGPoint::new(3.7, 8.8),
+            CGPoint::new(6.1, 12.6),
+        );
+        body.lineToPoint(CGPoint::new(9.9, 11.4));
+        body.lineToPoint(CGPoint::new(11.8, 14.8));
+        body.curveToPoint_controlPoint1_controlPoint2(
+            CGPoint::new(16.0, 15.8),
+            CGPoint::new(13.3, 15.5),
+            CGPoint::new(14.8, 15.9),
+        );
+        body.curveToPoint_controlPoint1_controlPoint2(
+            CGPoint::new(13.1, 7.7),
+            CGPoint::new(16.0, 12.5),
+            CGPoint::new(15.0, 9.7),
+        );
+        body.curveToPoint_controlPoint1_controlPoint2(
+            CGPoint::new(4.3, 4.5),
+            CGPoint::new(10.9, 5.4),
+            CGPoint::new(7.7, 4.3),
+        );
+        body.closePath();
+
+        NSColor::blackColor().setStroke();
+        NSColor::blackColor().setFill();
+
+        if filled {
+            body.fill();
+
+            let tail = NSBezierPath::bezierPath();
+            tail.moveToPoint(CGPoint::new(2.0, 2.1));
+            tail.lineToPoint(CGPoint::new(5.0, 5.1));
+            tail.setLineWidth(1.55);
+            tail.setLineCapStyle(NSLineCapStyle::Round);
+            tail.stroke();
+
+            let inner_spine = NSBezierPath::bezierPath();
+            inner_spine.moveToPoint(CGPoint::new(5.5, 5.6));
+            inner_spine.curveToPoint_controlPoint1_controlPoint2(
+                CGPoint::new(12.9, 12.8),
+                CGPoint::new(7.9, 7.9),
+                CGPoint::new(10.5, 10.5),
+            );
+            inner_spine.setLineWidth(1.15);
+            inner_spine.setLineCapStyle(NSLineCapStyle::Round);
+            if let Some(ctx) = NSGraphicsContext::currentContext() {
+                ctx.setCompositingOperation(NSCompositingOperation::DestinationOut);
+                inner_spine.stroke();
+                ctx.setCompositingOperation(NSCompositingOperation::SourceOver);
+            }
+        } else {
+            body.setLineWidth(1.4);
+            body.setLineJoinStyle(NSLineJoinStyle::Round);
+            body.setLineCapStyle(NSLineCapStyle::Round);
+            body.stroke();
+
+            let stem = NSBezierPath::bezierPath();
+            stem.moveToPoint(CGPoint::new(2.0, 2.1));
+            stem.curveToPoint_controlPoint1_controlPoint2(
+                CGPoint::new(12.5, 12.5),
+                CGPoint::new(5.4, 5.4),
+                CGPoint::new(9.2, 9.2),
+            );
+            stem.setLineWidth(1.3);
+            stem.setLineCapStyle(NSLineCapStyle::Round);
+            stem.stroke();
+        }
+
+        objc2::runtime::Bool::YES
+    });
+
+    let img = NSImage::imageWithSize_flipped_drawingHandler(size, false, &handler);
+    img.setTemplate(true);
+    img
 }
