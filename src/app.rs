@@ -552,7 +552,19 @@ impl FeatherBarController {
         }
 
         controller.update_toggle_icon(mtm);
-        diag_log("FeatherBarController initialized");
+        if let Ok(recs) = controller.ivars().native_hider.borrow_mut().read_tracked_records() {
+            let summary: Vec<String> = recs
+                .iter()
+                .map(|r| format!("{:?}={}", r.key, r.is_allowed))
+                .collect();
+            diag_log(&format!(
+                "FeatherBarController initialized; tracked({}): {}",
+                recs.len(),
+                summary.join(", ")
+            ));
+        } else {
+            diag_log("FeatherBarController initialized (plist not yet readable)");
+        }
         controller
     }
 

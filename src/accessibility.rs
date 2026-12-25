@@ -307,12 +307,26 @@ pub fn resolve_hidden_apps(
     let mut by_canonical: HashMap<String, HiddenAppItem> = HashMap::new();
 
     if !records.is_empty() {
+        // Track canonical IDs that STILL have an allowed (visible) record in macOS's plist
+        // (e.g. real `adhocBinary` isAllowed=true alongside a leftover bogus bundle record isAllowed=false).
+        let mut still_allowed_canon: HashSet<String> = HashSet::new();
+        for rec in records {
+            if rec.is_allowed && !rec.is_only_feather_bar_self() {
+                if let Some(item) = match_running_processes_for_record(rec, snapshot) {
+                    still_allowed_canon.insert(item.identity.canonical_id());
+                }
+            }
+        }
+
         for rec in records {
             if rec.is_allowed || rec.is_only_feather_bar_self() {
                 continue;
             }
             if let Some(item) = match_running_processes_for_record(rec, snapshot) {
                 let canon = item.identity.canonical_id();
+                if still_allowed_canon.contains(&canon) {
+                    continue;
+                }
                 if let Some(existing) = by_canonical.get_mut(&canon) {
                     for p in item.menu_item_pids {
                         if !existing.menu_item_pids.contains(&p) {
@@ -382,8 +396,9 @@ pub fn resolve_manageable_apps(
         let is_hidden = !rec.is_allowed;
         match by_canonical.get_mut(&canon) {
             Some(existing) => {
-                // If any matching canonical record is hidden, reflect hidden state.
-                existing.is_hidden = existing.is_hidden || is_hidden;
+                // Only treat an app as hidden if ALL matching tracked records are hidden
+                // (prevents a leftover stale duplicate from masking a still-allowed real record).
+                existing.is_hidden = existing.is_hidden && is_hidden;
                 for a in matched.identity.alias_bundle_ids {
                     if !existing.identity.alias_bundle_ids.contains(&a) {
                         existing.identity.alias_bundle_ids.push(a);
@@ -397,6 +412,16 @@ pub fn resolve_manageable_apps(
                         .identity
                         .alias_bundle_ids
                         .push(matched.identity.bundle_id);
+                }
+                if existing.identity.executable_path.is_none()
+                    && matched.identity.executable_path.is_some()
+                {
+                    existing.identity.executable_path = matched.identity.executable_path;
+                }
+                if existing.identity.executable_url.is_none()
+                    && matched.identity.executable_url.is_some()
+                {
+                    existing.identity.executable_url = matched.identity.executable_url;
                 }
             }
             None => {
@@ -824,11 +849,16 @@ pub fn discover_visible_top_bar_items_from_snapshot(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
+    let names: Vec<String> = found
+        .iter()
+        .map(|it| format!("{}@{:.0}", it.identity.canonical_id(), it.cg_x))
+        .collect();
     diag_log(&format!(
-        "ax_scan in {:.1}ms: agent_ok={} items={}",
+        "ax_scan in {:.1}ms: agent_ok={} items={} [{}]",
         t0.elapsed().as_secs_f64() * 1000.0,
         agent_queried_ok,
-        found.len()
+        found.len(),
+        names.join(", ")
     ));
 
     found

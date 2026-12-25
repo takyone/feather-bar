@@ -31,23 +31,31 @@ pub fn control_center_plist_path() -> Option<PathBuf> {
 
 /// Lightweight rotating diagnostic logger (`~/Library/Logs/FeatherBar.log`, capped at 64 KB).
 pub fn diag_log(msg: &str) {
-    let Some(home) = std::env::var_os("HOME") else {
+    #[cfg(test)]
+    {
+        let _ = msg;
         return;
-    };
-    let log_dir = PathBuf::from(home).join("Library/Logs");
-    let _ = fs::create_dir_all(&log_dir);
-    let path = log_dir.join("FeatherBar.log");
-    if let Ok(meta) = fs::metadata(&path) {
-        if meta.len() > 65_536 {
-            let _ = fs::write(&path, "");
-        }
     }
-    let ts_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = writeln!(f, "[{ts_ms}] {msg}");
+    #[cfg(not(test))]
+    {
+        let Some(home) = std::env::var_os("HOME") else {
+            return;
+        };
+        let log_dir = PathBuf::from(home).join("Library/Logs");
+        let _ = fs::create_dir_all(&log_dir);
+        let path = log_dir.join("FeatherBar.log");
+        if let Ok(meta) = fs::metadata(&path) {
+            if meta.len() > 65_536 {
+                let _ = fs::write(&path, "");
+            }
+        }
+        let ts_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(f, "[{ts_ms}] {msg}");
+        }
     }
 }
 
@@ -154,14 +162,7 @@ impl TrackedRecord {
     }
 
     pub fn is_only_feather_bar_self(&self) -> bool {
-        if self.key.is_feather_bar_self() {
-            return true;
-        }
-        !self.menu_item_locations.is_empty()
-            && self
-                .menu_item_locations
-                .iter()
-                .all(|loc| loc.is_feather_bar_self())
+        self.key.is_feather_bar_self()
     }
 }
 
@@ -897,10 +898,14 @@ fn update_codable_array_batch(
         unsafe { &*(obj as *const AnyObject as *const NSMutableArray<AnyObject>) };
     let count = arr.count();
     let mut matched_update_indices: HashSet<usize> = HashSet::new();
+    let mut matched_keys_log: Vec<String> = Vec::new();
+    let mut seen_record_keys: HashSet<AppLocation> = HashSet::new();
+    let mut duplicate_pair_starts: Vec<usize> = Vec::new();
     let mut result = BatchUpdateResult::default();
 
     // Update EVERY existing alternating `[key, val]` pair matching key, location, or menuItemLocations
     // (covers normal bundles, helper launchers like GeminiAppLauncher, AND adhocBinary apps like Proton Mail Bridge).
+    // Also detect any exact duplicate keys so Swift's PropertyListDecoder never sees duplicate Dictionary keys.
     if count >= 2 && count % 2 == 0 {
         let mut i = 0;
         while i + 1 < count {
@@ -918,9 +923,14 @@ fn update_codable_array_batch(
                     if let Some(key_loc) = extract_codable_location(k_dict)
                         .or_else(|| extract_codable_location(v_dict))
                     {
+                        if !seen_record_keys.insert(key_loc.clone()) {
+                            duplicate_pair_starts.push(i);
+                            i += 2;
+                            continue;
+                        }
                         let menu_item_locations = extract_menu_item_locations(v_dict);
                         let record = TrackedRecord {
-                            key: key_loc,
+                            key: key_loc.clone(),
                             menu_item_locations,
                             is_allowed: read_is_allowed(v_dict).unwrap_or(true),
                         };
@@ -929,6 +939,7 @@ fn update_codable_array_batch(
                                 if record.matches_identity(identity) {
                                     write_is_allowed(v_dict, *new_allowed);
                                     matched_update_indices.insert(u_idx);
+                                    matched_keys_log.push(format!("{:?}={}", key_loc, new_allowed));
                                 }
                             }
                         }
@@ -937,6 +948,18 @@ fn update_codable_array_batch(
             }
             i += 2;
         }
+    }
+
+    // Remove any exact duplicate `[key, val]` pairs from back to front so indices stay valid.
+    for dup_i in duplicate_pair_starts.into_iter().rev() {
+        unsafe {
+            let _: () = msg_send![arr, removeObjectAtIndex: dup_i + 1];
+            let _: () = msg_send![arr, removeObjectAtIndex: dup_i];
+        }
+    }
+
+    if !matched_keys_log.is_empty() {
+        diag_log(&format!("matched_records: [{}]", matched_keys_log.join(", ")));
     }
 
     result.matched_existing = matched_update_indices.len();
@@ -1147,5 +1170,38 @@ mod tests {
                 .is_allowed,
             false
         );
+    }
+
+    #[test]
+    fn deduplicates_exact_duplicate_keys_and_updates_antigravity_style_record() {
+        let inner = NSMutableArray::<AnyObject>::new();
+        let (k1, v1) = make_record_with_menu_locs(
+            &AppLocation::Bundle("com.google.antigravity".into()),
+            &[AppLocation::AdhocBinary(
+                "file:///tmp/FeatherBar.app/Contents/MacOS/feather-bar".into(),
+            )],
+            true,
+        );
+        let (k2, v2) = make_codable_pair(&AppLocation::Bundle("com.google.antigravity".into()), false);
+        for (k, v) in [(k1, v1), (k2, v2)] {
+            unsafe {
+                let _: () = msg_send![&*inner, addObject: &*k];
+                let _: () = msg_send![&*inner, addObject: &*v];
+            }
+        }
+        let inner_data = serialize_plist(&inner, NSPropertyListFormat::BinaryFormat_v1_0).unwrap();
+
+        let (updated, res) = update_tracked_value_batch(
+            &inner_data,
+            &[(AppIdentity::from_bundle_id("com.google.antigravity"), false)],
+        )
+        .unwrap();
+        assert_eq!(res.matched_existing, 1);
+        assert_eq!(res.added_new, 0);
+
+        let mut after = Vec::new();
+        collect_tracked_records_from_any(&updated, &mut after);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].is_allowed, false);
     }
 }
