@@ -1,13 +1,13 @@
-use std::collections::{HashMap, HashSet};
-use std::ffi::c_void;
-use std::fs;
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::PathBuf;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{msg_send, ClassType, MainThreadMarker};
 use objc2_app_kit::{NSApplication, NSModalResponseOK, NSOpenPanel};
-use objc2_core_foundation::{CFRetained, CFString};
 use objc2_foundation::{
     NSArray, NSData, NSDictionary, NSMutableArray, NSMutableDictionary, NSNumber,
     NSPropertyListFormat, NSPropertyListMutabilityOptions, NSPropertyListSerialization, NSString,
@@ -15,16 +15,6 @@ use objc2_foundation::{
 };
 
 use crate::config::BarConfig;
-
-#[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    fn CFPreferencesSetAppValue(
-        key: *const CFString,
-        value: *const c_void,
-        application_id: *const CFString,
-    );
-    fn CFPreferencesAppSynchronize(application_id: *const CFString) -> bool;
-}
 
 const CONTROL_CENTER_GROUP_REL: &str =
     "Library/Group Containers/group.com.apple.controlcenter/Library/Preferences";
@@ -39,21 +29,158 @@ pub fn control_center_plist_path() -> Option<PathBuf> {
     Some(control_center_prefs_dir()?.join(CONTROL_CENTER_PLIST_NAME))
 }
 
-fn control_center_cf_domain() -> Option<String> {
-    let dir = control_center_prefs_dir()?;
-    Some(
-        dir.join("group.com.apple.controlcenter")
-            .to_string_lossy()
-            .into_owned(),
-    )
+/// Lightweight rotating diagnostic logger (`~/Library/Logs/FeatherBar.log`, capped at 64 KB).
+pub fn diag_log(msg: &str) {
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let log_dir = PathBuf::from(home).join("Library/Logs");
+    let _ = fs::create_dir_all(&log_dir);
+    let path = log_dir.join("FeatherBar.log");
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.len() > 65_536 {
+            let _ = fs::write(&path, "");
+        }
+    }
+    let ts_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "[{ts_ms}] {msg}");
+    }
+}
+
+/// Normalized identity of a running macOS app / menu bar helper.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AppIdentity {
+    pub bundle_id: String,
+    pub executable_url: Option<String>,
+    pub executable_path: Option<String>,
+    pub parent_bundle_id: Option<String>,
+    /// Optional helper / companion bundle IDs (e.g. `com.google.GeminiMacOS.launcher` under `com.google.GeminiMacOS`).
+    pub alias_bundle_ids: Vec<String>,
+}
+
+impl AppIdentity {
+    pub fn from_bundle_id(bundle_id: impl Into<String>) -> Self {
+        Self {
+            bundle_id: bundle_id.into(),
+            executable_url: None,
+            executable_path: None,
+            parent_bundle_id: None,
+            alias_bundle_ids: Vec::new(),
+        }
+    }
+
+    pub fn canonical_id(&self) -> String {
+        if let Some(ref parent) = self.parent_bundle_id {
+            if !parent.is_empty() {
+                return parent.clone();
+            }
+        }
+        if !self.bundle_id.is_empty() {
+            return self.bundle_id.clone();
+        }
+        if let Some(ref url) = self.executable_url {
+            return format!("adhoc:{url}");
+        }
+        if let Some(ref p) = self.executable_path {
+            return format!("adhoc:file://{p}");
+        }
+        String::new()
+    }
+}
+
+/// Swift `AppLocation` enum stored inside macOS 27 `trackedApplications`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum AppLocation {
+    Bundle(String),
+    AdhocBinary(String),
+}
+
+impl AppLocation {
+    pub fn matches_identity(&self, id: &AppIdentity) -> bool {
+        match self {
+            AppLocation::Bundle(b) => {
+                (!id.bundle_id.is_empty() && b == &id.bundle_id)
+                    || id.parent_bundle_id.as_deref() == Some(b.as_str())
+                    || id.alias_bundle_ids.iter().any(|a| a == b)
+            }
+            AppLocation::AdhocBinary(url) => {
+                let target_path = normalize_file_url_to_path(url);
+                if let Some(ref exe_path) = id.executable_path {
+                    if !exe_path.is_empty() && target_path == *exe_path {
+                        return true;
+                    }
+                }
+                if let Some(ref exe_url) = id.executable_url {
+                    if exe_url == url || normalize_file_url_to_path(exe_url) == target_path {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    pub fn is_feather_bar_self(&self) -> bool {
+        match self {
+            AppLocation::Bundle(b) => b == "com.takyone.feather-bar",
+            AppLocation::AdhocBinary(u) => {
+                let p = normalize_file_url_to_path(u);
+                p.ends_with("/feather-bar") || p.contains("FeatherBar.app")
+            }
+        }
+    }
+}
+
+/// One decoded `[key, value]` record from `trackedApplications`.
+#[derive(Debug, Clone)]
+pub struct TrackedRecord {
+    pub key: AppLocation,
+    pub menu_item_locations: Vec<AppLocation>,
+    pub is_allowed: bool,
+}
+
+impl TrackedRecord {
+    pub fn matches_identity(&self, id: &AppIdentity) -> bool {
+        if self.key.matches_identity(id) {
+            return true;
+        }
+        self.menu_item_locations
+            .iter()
+            .any(|loc| loc.matches_identity(id))
+    }
+
+    pub fn is_only_feather_bar_self(&self) -> bool {
+        if self.key.is_feather_bar_self() {
+            return true;
+        }
+        !self.menu_item_locations.is_empty()
+            && self
+                .menu_item_locations
+                .iter()
+                .all(|loc| loc.is_feather_bar_self())
+    }
+}
+
+/// Outcome of a batch plist update.
+#[derive(Debug, Default)]
+pub struct BatchUpdateResult {
+    /// Apps that were brand-new to `trackedApplications` and initially added as `isAllowed = true`,
+    /// requiring a deferred `true -> false` flip so `MenuBarAgent` removes their active icon.
+    pub pending_switch_off: Vec<AppIdentity>,
+    pub matched_existing: usize,
+    pub added_new: usize,
 }
 
 /// Manages macOS 27 native per-app menu bar visibility via Control Center's `trackedApplications`.
 ///
 /// On macOS 27, `trackedApplications` is a binary plist `NSData` blob encoding Swift's
 /// `Dictionary<AppLocation, TrackedApp>` as an alternating flat array `[key0, val0, key1, val1, ...]`:
-/// - Key:   `{ "bundle": { "_0": "<bundle_id>" } }` (or `{ "adhocBinary": ... }`)
-/// - Value: `{ "location": { "bundle": { "_0": "<bundle_id>" } }, "menuItemLocations": [...], "isAllowed": Bool }`
+/// - Key:   `{ "bundle": { "_0": "<bundle_id>" } }` or `{ "adhocBinary": { "_0": { "relative": "file:///..." } } }`
+/// - Value: `{ "location": <AppLocation>, "menuItemLocations": [<AppLocation>, ...], "isAllowed": Bool }`
 pub struct NativeHider {
     granted_url: Option<Retained<NSURL>>,
     access_started: bool,
@@ -204,8 +331,8 @@ impl NativeHider {
         self.has_access()
     }
 
-    /// Read all tracked applications `(bundle_id -> isAllowed)` from macOS Control Center plist.
-    pub fn read_tracked_apps(&mut self) -> Result<HashMap<String, bool>, String> {
+    /// Read all tracked application records (both `bundle` and `adhocBinary`, with `menuItemLocations`).
+    pub fn read_tracked_records(&mut self) -> Result<Vec<TrackedRecord>, String> {
         let Some(path) = self.effective_plist_path() else {
             return Err("Control Center plist path unavailable".to_string());
         };
@@ -214,33 +341,36 @@ impl NativeHider {
 
         let (root_dict, _fmt) = parse_plist_dict(&bytes)?;
         let Some((_key_name, tracked_obj)) = find_tracked_applications_entry(&root_dict) else {
-            return Ok(HashMap::new());
+            return Ok(Vec::new());
         };
 
-        let mut map = HashMap::new();
-        collect_tracked_from_any(&tracked_obj, &mut map);
-        Ok(map)
-    }
-
-    /// Convenience helper returning all bundle IDs currently switched off (`isAllowed == false`).
-    pub fn read_disabled_bundles(&mut self) -> Result<HashSet<String>, String> {
-        let all = self.read_tracked_apps()?;
-        Ok(all
-            .into_iter()
-            .filter_map(|(k, allowed)| if !allowed { Some(k) } else { None })
-            .collect())
+        let mut records = Vec::new();
+        collect_tracked_records_from_any(&tracked_obj, &mut records);
+        Ok(records)
     }
 
     /// Update a single app's native menu bar visibility.
-    pub fn set_app_allowed(&mut self, bundle_id: &str, allowed: bool) -> Result<(), String> {
-        self.set_apps_allowed(&[(bundle_id.to_string(), allowed)])
+    pub fn set_app_allowed(
+        &mut self,
+        identity: &AppIdentity,
+        allowed: bool,
+    ) -> Result<BatchUpdateResult, String> {
+        self.set_apps_allowed(&[(identity.clone(), allowed)])
     }
 
-    /// Batch-update multiple apps' `isAllowed` flags in a single atomic plist + CFPreferences sync.
-    pub fn set_apps_allowed(&mut self, updates: &[(String, bool)]) -> Result<(), String> {
+    /// Batch-update multiple apps' `isAllowed` flags in a single atomic plist write.
+    ///
+    /// Writes atomically (`tmp` + `rename`) directly via the user-granted plist URL, avoiding
+    /// failing unentitled `CFPreferences` XPC calls while letting `cfprefsd`/`MenuBarAgent`
+    /// observe the rename immediately (~20–30ms).
+    pub fn set_apps_allowed(
+        &mut self,
+        updates: &[(AppIdentity, bool)],
+    ) -> Result<BatchUpdateResult, String> {
         if updates.is_empty() {
-            return Ok(());
+            return Ok(BatchUpdateResult::default());
         }
+        let t0 = Instant::now();
 
         let Some(path) = self.effective_plist_path() else {
             return Err("Control Center plist path unavailable".to_string());
@@ -263,55 +393,72 @@ impl NativeHider {
             return Err("No trackedApplications key found in Control Center plist".to_string());
         };
 
-        let updated_val = update_tracked_value_batch(&tracked_obj, updates)?;
+        let (updated_val, result) = update_tracked_value_batch(&tracked_obj, updates)?;
 
         unsafe {
             let k = NSString::from_str(&key_name);
             let _: () = msg_send![&*root_dict, setObject: &*updated_val, forKey: &*k];
         }
 
-        // 1. Primary path: write through CFPreferences so cfprefsd updates memory cache
-        //    and notifies MenuBarAgent immediately (sub-100ms) without inode churn.
-        let mut cf_sync_ok = false;
-        let mtime_before = fs::metadata(&path).and_then(|m| m.modified()).ok();
-        if let Some(domain) = control_center_cf_domain() {
-            let key_cf = CFString::from_str(&key_name);
-            let dom_cf = CFString::from_str(&domain);
-            unsafe {
-                CFPreferencesSetAppValue(
-                    CFRetained::as_ptr(&key_cf).as_ptr(),
-                    Retained::as_ptr(&updated_val) as *const c_void,
-                    CFRetained::as_ptr(&dom_cf).as_ptr(),
-                );
-                cf_sync_ok = CFPreferencesAppSynchronize(CFRetained::as_ptr(&dom_cf).as_ptr());
-            }
+        let out_data = serialize_plist(&root_dict, orig_format)?;
+        let out_bytes = unsafe { out_data.as_bytes_unchecked() };
+
+        // Atomic write via temp sibling + rename (triggers cfprefsd/MenuBarAgent directory watcher immediately).
+        let tmp_path = path.with_extension("plist.feather.tmp");
+        let write_res = fs::write(&tmp_path, out_bytes)
+            .and_then(|_| fs::rename(&tmp_path, &path))
+            .or_else(|_| {
+                let _ = fs::remove_file(&tmp_path);
+                fs::write(&path, out_bytes)
+            });
+
+        if let Err(e) = write_res {
+            let err_msg = format!("Failed to save Control Center plist ({e})");
+            diag_log(&format!("set_apps_allowed ERROR: {err_msg}"));
+            return Err(err_msg);
         }
 
-        // 2. Verify disk write or fallback to atomic direct write via user-granted file URL.
-        let mtime_after = fs::metadata(&path).and_then(|m| m.modified()).ok();
-        let disk_changed = mtime_before.is_some() && mtime_after != mtime_before;
-        if !cf_sync_ok || !disk_changed {
-            let out_data = serialize_plist(&root_dict, orig_format)?;
-            let out_bytes = unsafe { out_data.as_bytes_unchecked() };
-            let tmp_path = path.with_extension("plist.feather.tmp");
-            let direct_write_ok = fs::write(&tmp_path, out_bytes)
-                .and_then(|_| fs::rename(&tmp_path, &path))
-                .is_ok();
-            if let Some(domain) = control_center_cf_domain() {
-                let dom_cf = CFString::from_str(&domain);
-                unsafe {
-                    let _ = CFPreferencesAppSynchronize(CFRetained::as_ptr(&dom_cf).as_ptr());
-                }
-            }
-            if !direct_write_ok && !cf_sync_ok {
-                return Err(
-                    "Failed to save Control Center plist (re-grant file access)".to_string(),
-                );
-            }
-        }
+        let summary: Vec<String> = updates
+            .iter()
+            .map(|(id, a)| format!("{}->{}", id.canonical_id(), a))
+            .collect();
+        diag_log(&format!(
+            "set_apps_allowed ok in {:.1}ms: [{}] matched={} added={} pending_off={}",
+            t0.elapsed().as_secs_f64() * 1000.0,
+            summary.join(", "),
+            result.matched_existing,
+            result.added_new,
+            result.pending_switch_off.len()
+        ));
 
         self.last_error = None;
-        Ok(())
+        Ok(result)
+    }
+
+    /// Flip every currently disabled tracked record back to `isAllowed = true`.
+    pub fn allow_all_tracked(&mut self) -> Result<usize, String> {
+        let records = self.read_tracked_records()?;
+        let mut updates = Vec::new();
+        for rec in records {
+            if !rec.is_allowed && !rec.is_only_feather_bar_self() {
+                let id = match rec.key {
+                    AppLocation::Bundle(b) => AppIdentity::from_bundle_id(b),
+                    AppLocation::AdhocBinary(u) => AppIdentity {
+                        bundle_id: String::new(),
+                        executable_path: Some(normalize_file_url_to_path(&u)),
+                        executable_url: Some(u),
+                        parent_bundle_id: None,
+                        alias_bundle_ids: Vec::new(),
+                    },
+                };
+                updates.push((id, true));
+            }
+        }
+        let count = updates.len();
+        if count > 0 {
+            let _ = self.set_apps_allowed(&updates)?;
+        }
+        Ok(count)
     }
 }
 
@@ -322,6 +469,39 @@ impl Drop for NativeHider {
                 unsafe { url.stopAccessingSecurityScopedResource() };
             }
         }
+    }
+}
+
+/// Convert a `file:///Applications/Proton%20Mail%20Bridge.app/...` URL into a normalized POSIX path.
+pub fn normalize_file_url_to_path(url: &str) -> String {
+    let stripped = url.strip_prefix("file://").unwrap_or(url);
+    percent_decode(stripped)
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -377,58 +557,119 @@ fn find_tracked_applications_entry(
     None
 }
 
-/// Extract `<bundle_id>` from Apple's Codable enum dict:
-/// `{ "bundle": { "_0": "<bundle_id>" } }` or `{ "location": { "bundle": { "_0": "<bundle_id>" } } }`.
-fn extract_codable_bundle_id(dict: &NSDictionary<NSString, AnyObject>) -> Option<String> {
+fn get_string_for_key(dict: &NSDictionary<NSString, AnyObject>, key_name: &str) -> Option<String> {
+    let key = NSString::from_str(key_name);
+    let val: Option<Retained<AnyObject>> = unsafe { msg_send![dict, objectForKey: &*key] };
+    let v = val?;
+    if is_kind_of::<NSString>(&v) {
+        let s: &NSString = unsafe { &*(Retained::as_ptr(&v) as *const NSString) };
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
+/// Extract an `AppLocation` from Apple's Codable enum dict:
+/// - `{ "bundle": { "_0": "<bundle_id>" } }`
+/// - `{ "adhocBinary": { "_0": { "relative": "file:///..." } } }`
+/// - or nested under `{ "location": ... }`
+fn extract_codable_location(dict: &NSDictionary<NSString, AnyObject>) -> Option<AppLocation> {
     // 1. Direct `{ "bundle": { "_0": "..." } }` or `{ "bundle": "..." }`
     let bundle_key = NSString::from_str("bundle");
     let b_val: Option<Retained<AnyObject>> = unsafe { msg_send![dict, objectForKey: &*bundle_key] };
     if let Some(bv) = b_val {
         if is_kind_of::<NSString>(&bv) {
             let s: &NSString = unsafe { &*(Retained::as_ptr(&bv) as *const NSString) };
-            return Some(s.to_string());
+            return Some(AppLocation::Bundle(s.to_string()));
         }
         if is_kind_of::<NSDictionary>(&bv) {
             let inner: &NSDictionary<NSString, AnyObject> =
                 unsafe { &*(Retained::as_ptr(&bv) as *const NSDictionary<NSString, AnyObject>) };
+            if let Some(bid) = get_string_for_key(inner, "_0") {
+                return Some(AppLocation::Bundle(bid));
+            }
+        }
+    }
+
+    // 2. Direct `{ "adhocBinary": { "_0": { "relative": "file:///..." } } }`
+    let adhoc_key = NSString::from_str("adhocBinary");
+    let a_val: Option<Retained<AnyObject>> = unsafe { msg_send![dict, objectForKey: &*adhoc_key] };
+    if let Some(av) = a_val {
+        if is_kind_of::<NSString>(&av) {
+            let s: &NSString = unsafe { &*(Retained::as_ptr(&av) as *const NSString) };
+            return Some(AppLocation::AdhocBinary(s.to_string()));
+        }
+        if is_kind_of::<NSDictionary>(&av) {
+            let inner: &NSDictionary<NSString, AnyObject> =
+                unsafe { &*(Retained::as_ptr(&av) as *const NSDictionary<NSString, AnyObject>) };
             let zero_key = NSString::from_str("_0");
             let z_val: Option<Retained<AnyObject>> =
                 unsafe { msg_send![inner, objectForKey: &*zero_key] };
             if let Some(zv) = z_val {
                 if is_kind_of::<NSString>(&zv) {
                     let s: &NSString = unsafe { &*(Retained::as_ptr(&zv) as *const NSString) };
-                    return Some(s.to_string());
+                    return Some(AppLocation::AdhocBinary(s.to_string()));
                 }
+                if is_kind_of::<NSDictionary>(&zv) {
+                    let url_dict: &NSDictionary<NSString, AnyObject> = unsafe {
+                        &*(Retained::as_ptr(&zv) as *const NSDictionary<NSString, AnyObject>)
+                    };
+                    if let Some(rel) = get_string_for_key(url_dict, "relative") {
+                        return Some(AppLocation::AdhocBinary(rel));
+                    }
+                }
+            }
+            if let Some(rel) = get_string_for_key(inner, "relative") {
+                return Some(AppLocation::AdhocBinary(rel));
             }
         }
     }
 
-    // 2. Nested inside `"location": { "bundle": { "_0": "..." } }`
+    // 3. Nested inside `"location": { ... }`
     let loc_key = NSString::from_str("location");
     let loc_val: Option<Retained<AnyObject>> = unsafe { msg_send![dict, objectForKey: &*loc_key] };
     if let Some(lv) = loc_val {
         if is_kind_of::<NSDictionary>(&lv) {
             let loc_dict: &NSDictionary<NSString, AnyObject> =
                 unsafe { &*(Retained::as_ptr(&lv) as *const NSDictionary<NSString, AnyObject>) };
-            if let Some(bid) = extract_codable_bundle_id(loc_dict) {
-                return Some(bid);
+            if let Some(loc) = extract_codable_location(loc_dict) {
+                return Some(loc);
             }
         }
     }
 
-    // 3. Plain string keys fallback
+    // 4. Plain string keys fallback
     for k in ["bundleIdentifier", "bundleID", "bundleId", "identifier"] {
-        let key = NSString::from_str(k);
-        let val: Option<Retained<AnyObject>> = unsafe { msg_send![dict, objectForKey: &*key] };
-        if let Some(v) = val {
-            if is_kind_of::<NSString>(&v) {
-                let s: &NSString = unsafe { &*(Retained::as_ptr(&v) as *const NSString) };
-                return Some(s.to_string());
-            }
+        if let Some(s) = get_string_for_key(dict, k) {
+            return Some(AppLocation::Bundle(s));
         }
     }
 
     None
+}
+
+fn extract_menu_item_locations(val_dict: &NSDictionary<NSString, AnyObject>) -> Vec<AppLocation> {
+    let mut out = Vec::new();
+    let key = NSString::from_str("menuItemLocations");
+    let arr_val: Option<Retained<AnyObject>> = unsafe { msg_send![val_dict, objectForKey: &*key] };
+    let Some(av) = arr_val else {
+        return out;
+    };
+    if !is_kind_of::<NSArray>(&av) {
+        return out;
+    }
+    let arr: &NSArray<AnyObject> =
+        unsafe { &*(Retained::as_ptr(&av) as *const NSArray<AnyObject>) };
+    for elem in arr.iter() {
+        if is_kind_of::<NSDictionary>(&elem) {
+            let d: &NSDictionary<NSString, AnyObject> =
+                unsafe { &*(Retained::as_ptr(&elem) as *const NSDictionary<NSString, AnyObject>) };
+            if let Some(loc) = extract_codable_location(d) {
+                out.push(loc);
+            }
+        }
+    }
+    out
 }
 
 fn read_is_allowed(dict: &NSDictionary<NSString, AnyObject>) -> Option<bool> {
@@ -460,34 +701,59 @@ fn write_is_allowed(dict: &NSMutableDictionary<NSString, AnyObject>, allowed: bo
     false
 }
 
+fn make_codable_location_dict(
+    loc: &AppLocation,
+) -> Retained<NSMutableDictionary<NSString, AnyObject>> {
+    match loc {
+        AppLocation::Bundle(bundle_id) => {
+            let inner = NSMutableDictionary::<NSString, AnyObject>::new();
+            let zero_k = NSString::from_str("_0");
+            let bid_s = NSString::from_str(bundle_id);
+            unsafe {
+                let _: () = msg_send![&*inner, setObject: &*bid_s, forKey: &*zero_k];
+            }
+            let outer = NSMutableDictionary::<NSString, AnyObject>::new();
+            let bundle_k = NSString::from_str("bundle");
+            unsafe {
+                let _: () = msg_send![&*outer, setObject: &*inner, forKey: &*bundle_k];
+            }
+            outer
+        }
+        AppLocation::AdhocBinary(file_url) => {
+            let url_dict = NSMutableDictionary::<NSString, AnyObject>::new();
+            let rel_k = NSString::from_str("relative");
+            let url_s = NSString::from_str(file_url);
+            unsafe {
+                let _: () = msg_send![&*url_dict, setObject: &*url_s, forKey: &*rel_k];
+            }
+            let inner = NSMutableDictionary::<NSString, AnyObject>::new();
+            let zero_k = NSString::from_str("_0");
+            unsafe {
+                let _: () = msg_send![&*inner, setObject: &*url_dict, forKey: &*zero_k];
+            }
+            let outer = NSMutableDictionary::<NSString, AnyObject>::new();
+            let adhoc_k = NSString::from_str("adhocBinary");
+            unsafe {
+                let _: () = msg_send![&*outer, setObject: &*inner, forKey: &*adhoc_k];
+            }
+            outer
+        }
+    }
+}
+
 /// Construct a brand-new macOS 27 Codable pair `[keyDict, valDict]` for an app not yet tracked.
 fn make_codable_pair(
-    bundle_id: &str,
+    loc: &AppLocation,
     allowed: bool,
 ) -> (
     Retained<NSMutableDictionary<NSString, AnyObject>>,
     Retained<NSMutableDictionary<NSString, AnyObject>>,
 ) {
-    let make_loc = || {
-        let inner = NSMutableDictionary::<NSString, AnyObject>::new();
-        let zero_k = NSString::from_str("_0");
-        let bid_s = NSString::from_str(bundle_id);
-        unsafe {
-            let _: () = msg_send![&*inner, setObject: &*bid_s, forKey: &*zero_k];
-        }
-        let loc = NSMutableDictionary::<NSString, AnyObject>::new();
-        let bundle_k = NSString::from_str("bundle");
-        unsafe {
-            let _: () = msg_send![&*loc, setObject: &*inner, forKey: &*bundle_k];
-        }
-        loc
-    };
-
-    let key_dict = make_loc();
+    let key_dict = make_codable_location_dict(loc);
     let val_dict = NSMutableDictionary::<NSString, AnyObject>::new();
 
-    let loc_for_val = make_loc();
-    let loc_for_arr = make_loc();
+    let loc_for_val = make_codable_location_dict(loc);
+    let loc_for_arr = make_codable_location_dict(loc);
     let menu_locs = NSMutableArray::<AnyObject>::new();
     unsafe {
         let _: () = msg_send![&*menu_locs, addObject: &*loc_for_arr];
@@ -506,7 +772,7 @@ fn make_codable_pair(
     (key_dict, val_dict)
 }
 
-fn collect_tracked_from_any(obj: &AnyObject, out: &mut HashMap<String, bool>) {
+fn collect_tracked_records_from_any(obj: &AnyObject, out: &mut Vec<TrackedRecord>) {
     if is_kind_of::<NSData>(obj) {
         let data: &NSData = unsafe { &*(obj as *const AnyObject as *const NSData) };
         let mut fmt = NSPropertyListFormat::BinaryFormat_v1_0;
@@ -517,7 +783,7 @@ fn collect_tracked_from_any(obj: &AnyObject, out: &mut HashMap<String, bool>) {
                 &mut fmt,
             )
         } {
-            collect_tracked_from_any(&nested, out);
+            collect_tracked_records_from_any(&nested, out);
         }
         return;
     }
@@ -527,7 +793,7 @@ fn collect_tracked_from_any(obj: &AnyObject, out: &mut HashMap<String, bool>) {
             unsafe { &*(obj as *const AnyObject as *const NSArray<AnyObject>) };
         let count = arr.count();
 
-        // Check macOS 27 Swift Codable alternating `[key, value, key, value, ...]` format first.
+        // macOS 27 Swift Codable alternating `[key, value, key, value, ...]` format.
         let mut matched_pairs = false;
         if count >= 2 && count % 2 == 0 {
             let mut i = 0;
@@ -544,12 +810,17 @@ fn collect_tracked_from_any(obj: &AnyObject, out: &mut HashMap<String, bool>) {
                         let v_dict: &NSDictionary<NSString, AnyObject> = unsafe {
                             &*(Retained::as_ptr(&vo) as *const NSDictionary<NSString, AnyObject>)
                         };
-                        if let Some(allowed) = read_is_allowed(v_dict) {
+                        if let Some(is_allowed) = read_is_allowed(v_dict) {
                             matched_pairs = true;
-                            if let Some(bid) = extract_codable_bundle_id(k_dict)
-                                .or_else(|| extract_codable_bundle_id(v_dict))
+                            if let Some(key_loc) = extract_codable_location(k_dict)
+                                .or_else(|| extract_codable_location(v_dict))
                             {
-                                out.insert(bid, allowed);
+                                let menu_item_locations = extract_menu_item_locations(v_dict);
+                                out.push(TrackedRecord {
+                                    key: key_loc,
+                                    menu_item_locations,
+                                    is_allowed,
+                                });
                             }
                         }
                     }
@@ -563,7 +834,7 @@ fn collect_tracked_from_any(obj: &AnyObject, out: &mut HashMap<String, bool>) {
 
         // Fallback: flat array of record dictionaries
         for elem in arr.iter() {
-            collect_tracked_from_any(&elem, out);
+            collect_tracked_records_from_any(&elem, out);
         }
         return;
     }
@@ -571,18 +842,23 @@ fn collect_tracked_from_any(obj: &AnyObject, out: &mut HashMap<String, bool>) {
     if is_kind_of::<NSDictionary>(obj) {
         let dict: &NSDictionary<NSString, AnyObject> =
             unsafe { &*(obj as *const AnyObject as *const NSDictionary<NSString, AnyObject>) };
-        if let (Some(bid), Some(allowed)) =
-            (extract_codable_bundle_id(dict), read_is_allowed(dict))
+        if let (Some(key_loc), Some(is_allowed)) =
+            (extract_codable_location(dict), read_is_allowed(dict))
         {
-            out.insert(bid, allowed);
+            let menu_item_locations = extract_menu_item_locations(dict);
+            out.push(TrackedRecord {
+                key: key_loc,
+                menu_item_locations,
+                is_allowed,
+            });
         }
     }
 }
 
 fn update_tracked_value_batch(
     obj: &AnyObject,
-    updates: &[(String, bool)],
-) -> Result<Retained<AnyObject>, String> {
+    updates: &[(AppIdentity, bool)],
+) -> Result<(Retained<AnyObject>, BatchUpdateResult), String> {
     if is_kind_of::<NSData>(obj) {
         let data: &NSData = unsafe { &*(obj as *const AnyObject as *const NSData) };
         let mut nested_fmt = NSPropertyListFormat::BinaryFormat_v1_0;
@@ -595,34 +871,36 @@ fn update_tracked_value_batch(
             .map_err(|e| format!("Failed to decode nested trackedApplications plist: {e}"))?
         };
 
-        update_codable_array_batch(&nested_obj, updates)?;
+        let result = update_codable_array_batch(&nested_obj, updates)?;
         let new_data = serialize_plist(&nested_obj, nested_fmt)?;
-        return Ok(unsafe { Retained::cast_unchecked(new_data) });
+        return Ok((unsafe { Retained::cast_unchecked(new_data) }, result));
     }
 
-    update_codable_array_batch(obj, updates)?;
+    let result = update_codable_array_batch(obj, updates)?;
     let retained: Retained<AnyObject> = unsafe {
         let ptr = obj as *const AnyObject as *mut AnyObject;
         let _: *mut AnyObject = msg_send![ptr, retain];
         Retained::from_raw(ptr).ok_or_else(|| "Failed to retain updated array".to_string())?
     };
-    Ok(retained)
+    Ok((retained, result))
 }
 
 fn update_codable_array_batch(
     obj: &AnyObject,
-    updates: &[(String, bool)],
-) -> Result<(), String> {
+    updates: &[(AppIdentity, bool)],
+) -> Result<BatchUpdateResult, String> {
     if !is_kind_of::<NSArray>(obj) {
         return Err("trackedApplications payload is not a plist array".to_string());
     }
 
     let arr: &NSMutableArray<AnyObject> =
         unsafe { &*(obj as *const AnyObject as *const NSMutableArray<AnyObject>) };
-    let mut pending: HashMap<&str, bool> = updates.iter().map(|(b, a)| (b.as_str(), *a)).collect();
     let count = arr.count();
+    let mut matched_update_indices: HashSet<usize> = HashSet::new();
+    let mut result = BatchUpdateResult::default();
 
-    // Update existing alternating `[key, val]` pairs in-place (preserving all untouched entries).
+    // Update EVERY existing alternating `[key, val]` pair matching key, location, or menuItemLocations
+    // (covers normal bundles, helper launchers like GeminiAppLauncher, AND adhocBinary apps like Proton Mail Bridge).
     if count >= 2 && count % 2 == 0 {
         let mut i = 0;
         while i + 1 < count {
@@ -637,11 +915,22 @@ fn update_codable_array_batch(
                     let v_dict: &NSMutableDictionary<NSString, AnyObject> = unsafe {
                         &*(Retained::as_ptr(&vo) as *const NSMutableDictionary<NSString, AnyObject>)
                     };
-                    if let Some(bid) = extract_codable_bundle_id(k_dict)
-                        .or_else(|| extract_codable_bundle_id(v_dict))
+                    if let Some(key_loc) = extract_codable_location(k_dict)
+                        .or_else(|| extract_codable_location(v_dict))
                     {
-                        if let Some(new_allowed) = pending.remove(bid.as_str()) {
-                            write_is_allowed(v_dict, new_allowed);
+                        let menu_item_locations = extract_menu_item_locations(v_dict);
+                        let record = TrackedRecord {
+                            key: key_loc,
+                            menu_item_locations,
+                            is_allowed: read_is_allowed(v_dict).unwrap_or(true),
+                        };
+                        if !record.is_only_feather_bar_self() {
+                            for (u_idx, (identity, new_allowed)) in updates.iter().enumerate() {
+                                if record.matches_identity(identity) {
+                                    write_is_allowed(v_dict, *new_allowed);
+                                    matched_update_indices.insert(u_idx);
+                                }
+                            }
                         }
                     }
                 }
@@ -650,32 +939,111 @@ fn update_codable_array_batch(
         }
     }
 
-    // Append brand-new Codable pairs for any bundle IDs not yet present in the plist.
-    for (bid, allowed) in pending {
-        let (k_dict, v_dict) = make_codable_pair(bid, allowed);
+    result.matched_existing = matched_update_indices.len();
+
+    // Append brand-new Codable pairs for any apps genuinely not yet present in `trackedApplications`.
+    // MenuBarAgent only removes an active menu bar icon on a `true -> false` transition, so new
+    // records requested as hidden (`allowed == false`) are registered as `true` first and queued
+    // for a deferred switch-off.
+    let mut added_keys: HashSet<AppLocation> = HashSet::new();
+    for (u_idx, (identity, new_allowed)) in updates.iter().enumerate() {
+        if matched_update_indices.contains(&u_idx) {
+            continue;
+        }
+        let loc = if let Some(ref parent) = identity.parent_bundle_id {
+            if !parent.is_empty() {
+                AppLocation::Bundle(parent.clone())
+            } else if !identity.bundle_id.is_empty() {
+                AppLocation::Bundle(identity.bundle_id.clone())
+            } else if let Some(ref url) = identity.executable_url {
+                AppLocation::AdhocBinary(url.clone())
+            } else {
+                continue;
+            }
+        } else if !identity.bundle_id.is_empty() {
+            AppLocation::Bundle(identity.bundle_id.clone())
+        } else if let Some(ref url) = identity.executable_url {
+            AppLocation::AdhocBinary(url.clone())
+        } else {
+            continue;
+        };
+
+        if !added_keys.insert(loc.clone()) {
+            continue;
+        }
+
+        let initial_allowed = if !*new_allowed {
+            result.pending_switch_off.push(identity.clone());
+            true
+        } else {
+            true
+        };
+        let (k_dict, v_dict) = make_codable_pair(&loc, initial_allowed);
         unsafe {
             let _: () = msg_send![arr, addObject: &*k_dict];
             let _: () = msg_send![arr, addObject: &*v_dict];
         }
+        result.added_new += 1;
     }
 
-    Ok(())
+    Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn make_record_with_menu_locs(
+        key: &AppLocation,
+        menu_locs: &[AppLocation],
+        allowed: bool,
+    ) -> (
+        Retained<NSMutableDictionary<NSString, AnyObject>>,
+        Retained<NSMutableDictionary<NSString, AnyObject>>,
+    ) {
+        let key_dict = make_codable_location_dict(key);
+        let val_dict = NSMutableDictionary::<NSString, AnyObject>::new();
+        let loc_for_val = make_codable_location_dict(key);
+        let arr = NSMutableArray::<AnyObject>::new();
+        for ml in menu_locs {
+            let d = make_codable_location_dict(ml);
+            unsafe {
+                let _: () = msg_send![&*arr, addObject: &*d];
+            }
+        }
+        let allowed_num = NSNumber::new_bool(allowed);
+        unsafe {
+            let k_loc = NSString::from_str("location");
+            let k_menu = NSString::from_str("menuItemLocations");
+            let k_allow = NSString::from_str("isAllowed");
+            let _: () = msg_send![&*val_dict, setObject: &*loc_for_val, forKey: &*k_loc];
+            let _: () = msg_send![&*val_dict, setObject: &*arr, forKey: &*k_menu];
+            let _: () = msg_send![&*val_dict, setObject: &*allowed_num, forKey: &*k_allow];
+        }
+        (key_dict, val_dict)
+    }
+
     #[test]
-    fn codable_alternating_bplist_roundtrip_and_batch_update() {
-        // Build a realistic macOS 27 nested binary plist payload matching group.com.apple.controlcenter.plist
+    fn matches_bundle_helper_menu_item_locations_and_adhoc_binary() {
         let inner = NSMutableArray::<AnyObject>::new();
-        for (bid, allowed) in [
-            ("jp.naver.line.mac", true),
-            ("com.raycast.macos", true),
-            ("com.if.Amphetamine", false),
-        ] {
-            let (k, v) = make_codable_pair(bid, allowed);
+
+        // 1. Standard bundle record
+        let (k1, v1) = make_codable_pair(&AppLocation::Bundle("jp.naver.line.mac".into()), true);
+        // 2. Parent bundle with helper launcher in menuItemLocations (Gemini pattern)
+        let (k2, v2) = make_record_with_menu_locs(
+            &AppLocation::Bundle("com.google.GeminiMacOS".into()),
+            &[
+                AppLocation::Bundle("com.google.GeminiMacOS.launcher".into()),
+                AppLocation::Bundle("com.google.GeminiMacOS".into()),
+            ],
+            true,
+        );
+        // 3. Adhoc binary record with percent-encoded spaces (Proton Mail Bridge pattern)
+        let bridge_url =
+            "file:///Applications/Proton%20Mail%20Bridge.app/Contents/MacOS/bridge-gui".to_string();
+        let (k3, v3) = make_codable_pair(&AppLocation::AdhocBinary(bridge_url.clone()), true);
+
+        for (k, v) in [(k1, v1), (k2, v2), (k3, v3)] {
             unsafe {
                 let _: () = msg_send![&*inner, addObject: &*k];
                 let _: () = msg_send![&*inner, addObject: &*v];
@@ -683,29 +1051,101 @@ mod tests {
         }
         let inner_data = serialize_plist(&inner, NSPropertyListFormat::BinaryFormat_v1_0).unwrap();
 
-        // Read back before updates
-        let mut before = HashMap::new();
-        collect_tracked_from_any(&inner_data, &mut before);
-        assert_eq!(before.get("jp.naver.line.mac"), Some(&true));
-        assert_eq!(before.get("com.raycast.macos"), Some(&true));
-        assert_eq!(before.get("com.if.Amphetamine"), Some(&false));
+        // Read all 3 records
+        let mut before = Vec::new();
+        collect_tracked_records_from_any(&inner_data, &mut before);
+        assert_eq!(before.len(), 3);
 
-        // Batch update: hide LINE, show Amphetamine, and add brand-new app
-        let updated = update_tracked_value_batch(
+        // Hide:
+        // - Gemini via its helper launcher bundle ID (NOT top-level key!)
+        // - Proton Mail Bridge via its bundle ID + executable_path (matching adhocBinary!)
+        // - Brand-new untracked app (should enter as isAllowed=true + pending_switch_off!)
+        let gemini_helper = AppIdentity {
+            bundle_id: "com.google.GeminiMacOS.launcher".into(),
+            executable_url: None,
+            executable_path: None,
+            parent_bundle_id: None,
+            alias_bundle_ids: Vec::new(),
+        };
+        let proton_bridge = AppIdentity {
+            bundle_id: "com.protonmail.bridge".into(),
+            executable_url: Some(bridge_url.clone()),
+            executable_path: Some(
+                "/Applications/Proton Mail Bridge.app/Contents/MacOS/bridge-gui".into(),
+            ),
+            parent_bundle_id: None,
+            alias_bundle_ids: Vec::new(),
+        };
+        let brand_new = AppIdentity::from_bundle_id("com.example.brandnew");
+
+        let (updated, res) = update_tracked_value_batch(
             &inner_data,
             &[
-                ("jp.naver.line.mac".to_string(), false),
-                ("com.if.Amphetamine".to_string(), true),
-                ("io.tailscale.ipn.macos".to_string(), false),
+                (gemini_helper, false),
+                (proton_bridge, false),
+                (brand_new.clone(), false),
             ],
         )
         .unwrap();
 
-        let mut after = HashMap::new();
-        collect_tracked_from_any(&updated, &mut after);
-        assert_eq!(after.get("jp.naver.line.mac"), Some(&false));
-        assert_eq!(after.get("com.raycast.macos"), Some(&true));
-        assert_eq!(after.get("com.if.Amphetamine"), Some(&true));
-        assert_eq!(after.get("io.tailscale.ipn.macos"), Some(&false));
+        assert_eq!(res.matched_existing, 2);
+        assert_eq!(res.added_new, 1);
+        assert_eq!(res.pending_switch_off.len(), 1);
+        assert_eq!(res.pending_switch_off[0].bundle_id, "com.example.brandnew");
+
+        let mut after = Vec::new();
+        collect_tracked_records_from_any(&updated, &mut after);
+        assert_eq!(after.len(), 4);
+        assert_eq!(
+            after
+                .iter()
+                .find(|r| r.key == AppLocation::Bundle("jp.naver.line.mac".into()))
+                .unwrap()
+                .is_allowed,
+            true
+        );
+        assert_eq!(
+            after
+                .iter()
+                .find(|r| r.key == AppLocation::Bundle("com.google.GeminiMacOS".into()))
+                .unwrap()
+                .is_allowed,
+            false
+        );
+        assert_eq!(
+            after
+                .iter()
+                .find(|r| r.key == AppLocation::AdhocBinary(bridge_url.clone()))
+                .unwrap()
+                .is_allowed,
+            false
+        );
+        // Brand-new app starts true on pass 1 so MenuBarAgent registers it
+        assert_eq!(
+            after
+                .iter()
+                .find(|r| r.key == AppLocation::Bundle("com.example.brandnew".into()))
+                .unwrap()
+                .is_allowed,
+            true
+        );
+
+        // Pass 2: flip pending_switch_off to false
+        let (updated2, res2) =
+            update_tracked_value_batch(&updated, &[(brand_new, false)]).unwrap();
+        assert_eq!(res2.matched_existing, 1);
+        assert_eq!(res2.added_new, 0);
+        assert!(res2.pending_switch_off.is_empty());
+
+        let mut after2 = Vec::new();
+        collect_tracked_records_from_any(&updated2, &mut after2);
+        assert_eq!(
+            after2
+                .iter()
+                .find(|r| r.key == AppLocation::Bundle("com.example.brandnew".into()))
+                .unwrap()
+                .is_allowed,
+            false
+        );
     }
 }

@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::ffi::c_void;
 use std::ptr::NonNull;
 
 use block2::RcBlock;
@@ -17,8 +17,42 @@ use objc2_foundation::{NSDate, NSObject, NSObjectProtocol, NSRunLoop, NSString, 
 use crate::accessibility::{self, HiddenAppItem, ManageableAppItem};
 use crate::config::BarConfig;
 use crate::floating_panel::{DraggableTileView, FloatingBarPanel, SetupStatus};
-use crate::native_hider::NativeHider;
+use crate::native_hider::{diag_log, AppIdentity, NativeHider};
 use crate::option_drag::{DragGhostWindow, OptionDragTap, TopBarCandidate};
+
+#[link(name = "System", kind = "dylib")]
+unsafe extern "C" {
+    static _dispatch_main_q: c_void;
+    fn dispatch_async_f(
+        queue: *const c_void,
+        context: *mut c_void,
+        work: extern "C" fn(*mut c_void),
+    );
+}
+
+/// Wrapper to carry a `Weak<NSObject>` from main -> bg thread -> back to main via `dispatch_async_f`.
+/// Never loaded or dropped on the background thread; ownership returns to `_dispatch_main_q`.
+struct SendWeakObj(Weak<NSObject>);
+unsafe impl Send for SendWeakObj {}
+
+struct BgAxScanDelivery {
+    controller: SendWeakObj,
+    generation: u64,
+    candidates: Vec<TopBarCandidate>,
+}
+
+extern "C" fn apply_bg_ax_scan_on_main(ctx: *mut c_void) {
+    if ctx.is_null() {
+        return;
+    }
+    let delivery = unsafe { Box::from_raw(ctx as *mut BgAxScanDelivery) };
+    let Some(obj) = delivery.controller.0.load() else {
+        return;
+    };
+    let ctrl: &FeatherBarController =
+        unsafe { &*(Retained::as_ptr(&obj) as *const FeatherBarController) };
+    ctrl.apply_background_ax_candidates(delivery.generation, delivery.candidates);
+}
 
 pub struct ControllerIvars {
     /// Single status bar icon only — no spacer item, no inline menu bar expansion.
@@ -35,18 +69,22 @@ pub struct ControllerIvars {
     bulk_dirty: Cell<bool>,
     is_dragging: Cell<bool>,
     panel_open_anchor_y: Cell<f64>,
+    ax_scan_generation: Cell<u64>,
     config: RefCell<BarConfig>,
     auto_collapse_timer: RefCell<Option<Retained<NSTimer>>>,
-    /// Deferred 1-shot timer to load MenuBarAgent AX coordinates AFTER the panel is already visible.
-    ax_arm_timer: RefCell<Option<Retained<NSTimer>>>,
+    /// Post-change background AX refresh timers (re-sync candidates after MenuBarAgent's ~0.78s animation).
+    post_change_timers: RefCell<Vec<Retained<NSTimer>>>,
+    /// Deferred `true -> false` flip timer for brand-new apps added to `trackedApplications`.
+    switch_off_timer: RefCell<Option<Retained<NSTimer>>>,
+    pending_switch_off: RefCell<Vec<AppIdentity>>,
     /// Only active while floating panel is open (all torn down immediately on close -> 0% idle CPU).
     menubar_watch_timer: RefCell<Option<Retained<NSTimer>>>,
     global_click_monitor: RefCell<Option<Retained<AnyObject>>>,
     local_event_monitor: RefCell<Option<Retained<AnyObject>>>,
     option_drag_tap: RefCell<Option<OptionDragTap>>,
-    pending_hide_bundle: RefCell<Option<String>>,
-    /// Temporarily revealed bundle ID when user clicks a hidden app in the floating bar.
-    temporarily_revealed_bundle: RefCell<Option<String>>,
+    pending_hide_identity: RefCell<Option<AppIdentity>>,
+    /// Temporarily revealed app when user clicks a hidden app in the floating bar.
+    temporarily_revealed_identity: RefCell<Option<AppIdentity>>,
     rehide_click_monitor: RefCell<Option<Retained<AnyObject>>>,
 }
 
@@ -136,19 +174,19 @@ define_class!(
             }
 
             let idx = tile.item_index();
-            let bundle_id = self
+            let identity = self
                 .ivars()
                 .hidden_items
                 .borrow()
                 .get(idx)
-                .map(|it| it.bundle_id.clone());
+                .map(|it| it.identity.clone());
 
-            let Some(bundle_id) = bundle_id else {
+            let Some(identity) = identity else {
                 self.schedule_auto_collapse();
                 return;
             };
 
-            self.set_bundles_hidden(mtm, &[(bundle_id, false)]);
+            self.set_apps_hidden(mtm, &[(identity, false)]);
         }
 
         // === Drag from Top Menu Bar down into Floating Bar (⌘+drag or ⌥+drag) ===
@@ -168,8 +206,8 @@ define_class!(
             self.ivars().floating_panel.highlight_outer_drop(over_panel);
         }
 
-        #[unsafe(method(onTopBarOptionDragEndIndex:inPanel:))]
-        fn on_top_bar_option_drag_end(&self, idx: isize, in_panel: bool) {
+        #[unsafe(method(onTopBarOptionDragEndInPanel:))]
+        fn on_top_bar_option_drag_end(&self, in_panel: bool) {
             self.ivars().is_dragging.set(false);
             self.ivars().drag_ghost.hide();
             self.ivars().floating_panel.highlight_outer_drop(false);
@@ -179,19 +217,18 @@ define_class!(
                 return;
             }
 
-            let bundle_id = self
+            let dropped = self
                 .ivars()
                 .option_drag_tap
                 .borrow()
                 .as_ref()
-                .and_then(|tap| tap.candidate(idx as usize))
-                .map(|c| c.bundle_id);
+                .and_then(|tap| tap.take_dropped_candidate());
 
-            if let Some(bid) = bundle_id {
-                *self.ivars().pending_hide_bundle.borrow_mut() = Some(bid);
+            if let Some(cand) = dropped {
+                *self.ivars().pending_hide_identity.borrow_mut() = Some(cand.identity);
                 unsafe {
                     let _ = NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                        0.005,
+                        0.001,
                         self,
                         sel!(onExecutePendingTopDrop:),
                         None,
@@ -204,49 +241,44 @@ define_class!(
         #[unsafe(method(onExecutePendingTopDrop:))]
         fn on_execute_pending_top_drop(&self, _timer: Option<&NSTimer>) {
             let mtm = MainThreadMarker::from(self);
-            let Some(bundle_id) = self.ivars().pending_hide_bundle.borrow_mut().take() else {
+            let Some(identity) = self.ivars().pending_hide_identity.borrow_mut().take() else {
                 return;
             };
-            self.set_bundles_hidden(mtm, &[(bundle_id, true)]);
+            self.set_apps_hidden(mtm, &[(identity, true)]);
         }
 
-        /// Deferred 1-shot AX scan after the panel is already drawn (keeps panel open latency ~1ms!).
-        #[unsafe(method(onArmTopBarDragTimer:))]
-        fn on_arm_top_bar_drag_timer(&self, _timer: Option<&NSTimer>) {
-            let mtm = MainThreadMarker::from(self);
-            self.ivars().ax_arm_timer.borrow_mut().take();
+        #[unsafe(method(onPostChangeAxRefreshTimer:))]
+        fn on_post_change_ax_refresh_timer(&self, _timer: Option<&NSTimer>) {
             if !self.ivars().is_open.get() || self.ivars().bulk_picker_open.get() {
                 return;
             }
-            if !accessibility::is_accessibility_trusted()
-                || !self.ivars().native_hider.borrow().has_access()
-            {
+            self.trigger_background_ax_refresh();
+        }
+
+        #[unsafe(method(onSwitchOffNewAppsTimer:))]
+        fn on_switch_off_new_apps_timer(&self, _timer: Option<&NSTimer>) {
+            let mtm = MainThreadMarker::from(self);
+            self.ivars().switch_off_timer.borrow_mut().take();
+            let pending: Vec<AppIdentity> =
+                self.ivars().pending_switch_off.borrow_mut().drain(..).collect();
+            if pending.is_empty() {
                 return;
             }
-
-            let anchor = self.toggle_button_screen_rect(mtm);
-            let visible_top = accessibility::discover_visible_top_bar_items();
-            let candidates: Vec<TopBarCandidate> = visible_top
-                .into_iter()
-                .map(|it| TopBarCandidate {
-                    bundle_id: it.bundle_id,
-                    pid: it.pid,
-                    cg_x: it.cg_x,
-                    width: it.width,
-                })
-                .collect();
-
-            let primary_h = Self::primary_screen_height(mtm);
-            let panel_rect = self.ivars().floating_panel.panel_frame();
-            let tap = OptionDragTap::start(
-                self,
-                candidates,
-                anchor.origin.x,
-                anchor.origin.x + anchor.size.width,
-                primary_h,
-                panel_rect,
-            );
-            *self.ivars().option_drag_tap.borrow_mut() = tap;
+            diag_log(&format!(
+                "switch_off_new_apps firing for {} newly tracked app(s)",
+                pending.len()
+            ));
+            let updates: Vec<(AppIdentity, bool)> =
+                pending.into_iter().map(|id| (id, false)).collect();
+            let _ = self
+                .ivars()
+                .native_hider
+                .borrow_mut()
+                .set_apps_allowed(&updates);
+            if self.ivars().is_open.get() && !self.ivars().bulk_picker_open.get() {
+                self.open_floating_panel(mtm);
+                self.schedule_post_change_ax_refreshes();
+            }
         }
 
         // === Bulk Actions: Instant Staged Multi-Select + Single Batch Write ===
@@ -256,14 +288,14 @@ define_class!(
             self.ivars().bulk_picker_open.set(true);
             self.ivars().bulk_dirty.set(false);
 
-            let tracked = self
+            let records = self
                 .ivars()
                 .native_hider
                 .borrow_mut()
-                .read_tracked_apps()
+                .read_tracked_records()
                 .unwrap_or_default();
-            // Zero AX scan needed here — trackedApplications already lists every menu bar app!
-            let manageable = accessibility::resolve_manageable_apps(&tracked, &[]);
+            let snapshot = accessibility::snapshot_running_apps();
+            let manageable = accessibility::resolve_manageable_apps(&records, &snapshot);
             *self.ivars().manageable_items.borrow_mut() = manageable;
 
             self.open_floating_panel(mtm);
@@ -292,14 +324,14 @@ define_class!(
             self.ivars().bulk_picker_open.set(false);
 
             if dirty {
-                let updates: Vec<(String, bool)> = self
+                let updates: Vec<(AppIdentity, bool)> = self
                     .ivars()
                     .manageable_items
                     .borrow()
                     .iter()
-                    .map(|a| (a.bundle_id.clone(), a.is_hidden))
+                    .map(|a| (a.identity.clone(), a.is_hidden))
                     .collect();
-                self.set_bundles_hidden(mtm, &updates);
+                self.set_apps_hidden(mtm, &updates);
             } else {
                 self.open_floating_panel(mtm);
             }
@@ -309,7 +341,6 @@ define_class!(
         fn on_bulk_hide_all_clicked(&self, _sender: Option<&NSObject>) {
             let mtm = MainThreadMarker::from(self);
             if self.ivars().bulk_picker_open.get() {
-                // Inside picker: instantly check every app in memory (0ms!)
                 {
                     let mut items = self.ivars().manageable_items.borrow_mut();
                     for item in items.iter_mut() {
@@ -321,24 +352,24 @@ define_class!(
                 return;
             }
 
-            // From context menu: batch-hide all tracked running apps in a single write!
-            let tracked = self
+            let records = self
                 .ivars()
                 .native_hider
                 .borrow_mut()
-                .read_tracked_apps()
+                .read_tracked_records()
                 .unwrap_or_default();
-            let manageable = accessibility::resolve_manageable_apps(&tracked, &[]);
-            let updates: Vec<(String, bool)> = manageable
+            let snapshot = accessibility::snapshot_running_apps();
+            let manageable = accessibility::resolve_manageable_apps(&records, &snapshot);
+            let updates: Vec<(AppIdentity, bool)> = manageable
                 .into_iter()
                 .filter(|a| !a.is_hidden)
-                .map(|a| (a.bundle_id, true))
+                .map(|a| (a.identity, true))
                 .collect();
 
             if updates.is_empty() {
                 self.open_floating_panel(mtm);
             } else {
-                self.set_bundles_hidden(mtm, &updates);
+                self.set_apps_hidden(mtm, &updates);
             }
         }
 
@@ -346,7 +377,6 @@ define_class!(
         fn on_bulk_show_all_clicked(&self, _sender: Option<&NSObject>) {
             let mtm = MainThreadMarker::from(self);
             if self.ivars().bulk_picker_open.get() {
-                // Inside picker: instantly uncheck every app in memory (0ms!)
                 {
                     let mut items = self.ivars().manageable_items.borrow_mut();
                     for item in items.iter_mut() {
@@ -359,16 +389,18 @@ define_class!(
             }
 
             self.clear_temporary_reveal();
-            let mut set = self.ivars().config.borrow().hidden_bundles.clone();
-            if let Ok(disabled) = self.ivars().native_hider.borrow_mut().read_disabled_bundles() {
-                set.extend(disabled);
+            match self.ivars().native_hider.borrow_mut().allow_all_tracked() {
+                Ok(_) => {
+                    let mut cfg = self.ivars().config.borrow_mut();
+                    cfg.hidden_bundles.clear();
+                    cfg.save();
+                }
+                Err(err) => {
+                    self.ivars().native_hider.borrow_mut().last_error = Some(err);
+                }
             }
-            let updates: Vec<(String, bool)> = set.into_iter().map(|b| (b, false)).collect();
-            if updates.is_empty() {
-                self.open_floating_panel(mtm);
-            } else {
-                self.set_bundles_hidden(mtm, &updates);
-            }
+            self.open_floating_panel(mtm);
+            self.schedule_post_change_ax_refreshes();
         }
 
         #[unsafe(method(onGrantPlistAccessClicked:))]
@@ -491,15 +523,18 @@ impl FeatherBarController {
             bulk_dirty: Cell::new(false),
             is_dragging: Cell::new(false),
             panel_open_anchor_y: Cell::new(0.0),
+            ax_scan_generation: Cell::new(0),
             config: RefCell::new(config),
             auto_collapse_timer: RefCell::new(None),
-            ax_arm_timer: RefCell::new(None),
+            post_change_timers: RefCell::new(Vec::new()),
+            switch_off_timer: RefCell::new(None),
+            pending_switch_off: RefCell::new(Vec::new()),
             menubar_watch_timer: RefCell::new(None),
             global_click_monitor: RefCell::new(None),
             local_event_monitor: RefCell::new(None),
             option_drag_tap: RefCell::new(None),
-            pending_hide_bundle: RefCell::new(None),
-            temporarily_revealed_bundle: RefCell::new(None),
+            pending_hide_identity: RefCell::new(None),
+            temporarily_revealed_identity: RefCell::new(None),
             rehide_click_monitor: RefCell::new(None),
         });
         let controller: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -517,6 +552,7 @@ impl FeatherBarController {
         }
 
         controller.update_toggle_icon(mtm);
+        diag_log("FeatherBarController initialized");
         controller
     }
 
@@ -555,10 +591,20 @@ impl FeatherBarController {
         );
     }
 
-    /// Batch-update `(bundle_id, hide)` via macOS 27 Native Hiding and immediately redraw (no sleep!).
-    fn set_bundles_hidden(&self, mtm: MainThreadMarker, updates: &[(String, bool)]) {
-        let native_updates: Vec<(String, bool)> =
-            updates.iter().map(|(b, hide)| (b.clone(), !*hide)).collect();
+    /// Batch-update `(AppIdentity, hide)` via macOS 27 Native Hiding and immediately redraw (0ms sleep!).
+    fn set_apps_hidden(&self, mtm: MainThreadMarker, updates: &[(AppIdentity, bool)]) {
+        // Optimistically remove any newly-hidden apps from cached drag targets immediately
+        // so their pre-animation slot can never be re-grabbed during MenuBarAgent's slide-out.
+        let hiding_ids: Vec<AppIdentity> = updates
+            .iter()
+            .filter_map(|(id, hide)| if *hide { Some(id.clone()) } else { None })
+            .collect();
+        if let Some(tap) = self.ivars().option_drag_tap.borrow().as_ref() {
+            tap.remove_identities(&hiding_ids);
+        }
+
+        let native_updates: Vec<(AppIdentity, bool)> =
+            updates.iter().map(|(id, hide)| (id.clone(), !*hide)).collect();
 
         let res = self
             .ivars()
@@ -567,16 +613,40 @@ impl FeatherBarController {
             .set_apps_allowed(&native_updates);
 
         match res {
-            Ok(()) => {
+            Ok(batch_res) => {
                 let mut cfg = self.ivars().config.borrow_mut();
-                for (bid, hide) in updates {
+                for (id, hide) in updates {
+                    let canon = id.canonical_id();
                     if *hide {
-                        cfg.hidden_bundles.insert(bid.clone());
+                        cfg.hidden_bundles.insert(canon);
                     } else {
-                        cfg.hidden_bundles.remove(bid);
+                        cfg.hidden_bundles.remove(&canon);
+                        if !id.bundle_id.is_empty() {
+                            cfg.hidden_bundles.remove(&id.bundle_id);
+                        }
                     }
                 }
                 cfg.save();
+
+                if !batch_res.pending_switch_off.is_empty() {
+                    self.ivars()
+                        .pending_switch_off
+                        .borrow_mut()
+                        .extend(batch_res.pending_switch_off);
+                    if let Some(old) = self.ivars().switch_off_timer.borrow_mut().take() {
+                        old.invalidate();
+                    }
+                    let t = unsafe {
+                        NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                            0.35,
+                            self,
+                            sel!(onSwitchOffNewAppsTimer:),
+                            None,
+                            false,
+                        )
+                    };
+                    *self.ivars().switch_off_timer.borrow_mut() = Some(t);
+                }
             }
             Err(err) => {
                 self.ivars().native_hider.borrow_mut().last_error = Some(err);
@@ -584,6 +654,7 @@ impl FeatherBarController {
         }
 
         self.open_floating_panel(mtm);
+        self.schedule_post_change_ax_refreshes();
     }
 
     fn open_hidden_app_item(&self, item: &HiddenAppItem) {
@@ -595,22 +666,22 @@ impl FeatherBarController {
                 .ivars()
                 .native_hider
                 .borrow_mut()
-                .set_app_allowed(&item.bundle_id, true)
+                .set_app_allowed(&item.identity, true)
                 .is_ok()
         {
-            Self::pump_runloop(0.14);
-            let pressed = accessibility::press_app_menu_bar_item(item.pid);
+            Self::pump_runloop(0.18);
+            let pressed = accessibility::press_any_app_menu_bar_item(&item.menu_item_pids);
             if !pressed {
                 accessibility::activate_app(item.pid);
                 let _ = self
                     .ivars()
                     .native_hider
                     .borrow_mut()
-                    .set_app_allowed(&item.bundle_id, false);
+                    .set_app_allowed(&item.identity, false);
                 return;
             }
 
-            *self.ivars().temporarily_revealed_bundle.borrow_mut() = Some(item.bundle_id.clone());
+            *self.ivars().temporarily_revealed_identity.borrow_mut() = Some(item.identity.clone());
             let weak = Weak::new(self);
             let block = RcBlock::new(move |_ev: NonNull<NSEvent>| {
                 if let Some(ctrl) = weak.load() {
@@ -634,7 +705,7 @@ impl FeatherBarController {
                 &block,
             );
             *self.ivars().rehide_click_monitor.borrow_mut() = mon;
-        } else if !accessibility::press_app_menu_bar_item(item.pid) {
+        } else if !accessibility::press_any_app_menu_bar_item(&item.menu_item_pids) {
             accessibility::activate_app(item.pid);
         }
     }
@@ -643,12 +714,12 @@ impl FeatherBarController {
         if let Some(mon) = self.ivars().rehide_click_monitor.borrow_mut().take() {
             unsafe { NSEvent::removeMonitor(&mon) };
         }
-        if let Some(bid) = self.ivars().temporarily_revealed_bundle.borrow_mut().take() {
+        if let Some(id) = self.ivars().temporarily_revealed_identity.borrow_mut().take() {
             let _ = self
                 .ivars()
                 .native_hider
                 .borrow_mut()
-                .set_app_allowed(&bid, false);
+                .set_app_allowed(&id, false);
         }
     }
 
@@ -688,38 +759,30 @@ impl FeatherBarController {
         NSRunLoop::currentRunLoop().runUntilDate(&until);
     }
 
-    /// Opens the floating panel instantly (~1ms): reads local 4KB plist only, defers AX scan for ⌘/⌥+drag!
+    /// Opens or updates the floating panel instantaneously (<2ms): never blocks the main thread on AX!
     fn open_floating_panel(&self, mtm: MainThreadMarker) {
         self.clear_temporary_reveal();
-        self.stop_panel_monitors();
 
         let anchor = self.toggle_button_screen_rect(mtm);
         self.ivars().panel_open_anchor_y.set(anchor.origin.y);
 
         let ax_granted = accessibility::is_accessibility_trusted();
         let plist_granted = self.ivars().native_hider.borrow().has_access();
+        let snapshot = accessibility::snapshot_running_apps();
 
         if self.ivars().bulk_picker_open.get() && plist_granted {
             self.render_bulk_picker(mtm);
         } else {
             self.ivars().bulk_picker_open.set(false);
-            let tracked = self
+            let records = self
                 .ivars()
                 .native_hider
                 .borrow_mut()
-                .read_tracked_apps()
+                .read_tracked_records()
                 .unwrap_or_default();
-
-            let hidden_ids: HashSet<String> = if !tracked.is_empty() {
-                tracked
-                    .iter()
-                    .filter_map(|(k, allowed)| if !*allowed { Some(k.clone()) } else { None })
-                    .collect()
-            } else {
-                self.ivars().config.borrow().hidden_bundles.clone()
-            };
-
-            let hidden_apps = accessibility::resolve_hidden_apps(&hidden_ids);
+            let fallback_ids = self.ivars().config.borrow().hidden_bundles.clone();
+            let hidden_apps =
+                accessibility::resolve_hidden_apps(&records, &fallback_ids, &snapshot);
             *self.ivars().hidden_items.borrow_mut() = hidden_apps;
 
             let err_owned = self.ivars().native_hider.borrow().last_error.clone();
@@ -737,11 +800,13 @@ impl FeatherBarController {
             );
         }
 
-        self.ivars().is_open.set(true);
+        let was_open = self.ivars().is_open.replace(true);
         self.update_toggle_icon(mtm);
-        self.start_panel_monitors(
-            ax_granted && plist_granted && !self.ivars().bulk_picker_open.get(),
-        );
+
+        let arm_top_bar_drag =
+            ax_granted && plist_granted && !self.ivars().bulk_picker_open.get();
+        self.ensure_panel_monitors(mtm, arm_top_bar_drag, anchor, snapshot, !was_open);
+
         if !self.ivars().bulk_picker_open.get() {
             self.schedule_auto_collapse();
         }
@@ -759,90 +824,203 @@ impl FeatherBarController {
         self.update_toggle_icon(mtm);
     }
 
-    fn start_panel_monitors(&self, arm_top_bar_drag: bool) {
-        self.stop_panel_monitors();
+    /// Arms or updates panel monitors in-place without tearing down `OptionDragTap` between drops!
+    fn ensure_panel_monitors(
+        &self,
+        mtm: MainThreadMarker,
+        arm_top_bar_drag: bool,
+        anchor: CGRect,
+        snapshot: accessibility::RunningAppSnapshot,
+        trigger_initial_scan: bool,
+    ) {
+        // 1. Global outside-click monitor (create once while open)
+        if self.ivars().global_click_monitor.borrow().is_none() {
+            let weak_global = Weak::new(self);
+            let global_block = RcBlock::new(move |_event: NonNull<NSEvent>| {
+                let Some(ctrl) = weak_global.load() else {
+                    return;
+                };
+                if ctrl.ivars().is_dragging.get() || !ctrl.ivars().is_open.get() {
+                    return;
+                }
+                let mtm = MainThreadMarker::from(&*ctrl);
+                let mouse_pt = NSEvent::mouseLocation();
+                if ctrl.is_in_top_menu_bar_band(mouse_pt, mtm) {
+                    return;
+                }
+                let panel_rect = ctrl.ivars().floating_panel.panel_frame();
+                let toggle_rect = ctrl.toggle_button_screen_rect(mtm);
+                if !Self::point_in_rect(mouse_pt, panel_rect)
+                    && !Self::point_in_rect(mouse_pt, toggle_rect)
+                {
+                    ctrl.close_floating_panel(mtm);
+                }
+            });
+            let click_mask = NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown;
+            let global_mon =
+                NSEvent::addGlobalMonitorForEventsMatchingMask_handler(click_mask, &global_block);
+            *self.ivars().global_click_monitor.borrow_mut() = global_mon;
+        }
 
-        // 1. Global outside-click monitor.
-        let weak_global = Weak::new(self);
-        let global_block = RcBlock::new(move |_event: NonNull<NSEvent>| {
-            let Some(ctrl) = weak_global.load() else {
-                return;
-            };
-            if ctrl.ivars().is_dragging.get() || !ctrl.ivars().is_open.get() {
-                return;
-            }
-            let mtm = MainThreadMarker::from(&*ctrl);
-            let mouse_pt = NSEvent::mouseLocation();
-            if ctrl.is_in_top_menu_bar_band(mouse_pt, mtm) {
-                return;
-            }
-            let panel_rect = ctrl.ivars().floating_panel.panel_frame();
-            let toggle_rect = ctrl.toggle_button_screen_rect(mtm);
-            if !Self::point_in_rect(mouse_pt, panel_rect)
-                && !Self::point_in_rect(mouse_pt, toggle_rect)
-            {
-                ctrl.close_floating_panel(mtm);
-            }
-        });
-        let click_mask = NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown;
-        let global_mon =
-            NSEvent::addGlobalMonitorForEventsMatchingMask_handler(click_mask, &global_block);
-        *self.ivars().global_click_monitor.borrow_mut() = global_mon;
-
-        // 2. Local Escape key monitor.
-        let weak_local = Weak::new(self);
-        let local_block = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
-            let ev = unsafe { event.as_ref() };
-            if ev.r#type() == NSEventType::KeyDown && ev.keyCode() == 53 {
-                if let Some(ctrl) = weak_local.load() {
-                    if ctrl.ivars().is_open.get() {
-                        let mtm = MainThreadMarker::from(&*ctrl);
-                        ctrl.close_floating_panel(mtm);
-                        return std::ptr::null_mut();
+        // 2. Local Escape key monitor (create once while open)
+        if self.ivars().local_event_monitor.borrow().is_none() {
+            let weak_local = Weak::new(self);
+            let local_block = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+                let ev = unsafe { event.as_ref() };
+                if ev.r#type() == NSEventType::KeyDown && ev.keyCode() == 53 {
+                    if let Some(ctrl) = weak_local.load() {
+                        if ctrl.ivars().is_open.get() {
+                            let mtm = MainThreadMarker::from(&*ctrl);
+                            ctrl.close_floating_panel(mtm);
+                            return std::ptr::null_mut();
+                        }
                     }
                 }
-            }
-            event.as_ptr()
-        });
-        let local_mon = unsafe {
-            NSEvent::addLocalMonitorForEventsMatchingMask_handler(
-                NSEventMask::KeyDown,
-                &local_block,
-            )
-        };
-        *self.ivars().local_event_monitor.borrow_mut() = local_mon;
+                event.as_ptr()
+            });
+            let local_mon = unsafe {
+                NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+                    NSEventMask::KeyDown,
+                    &local_block,
+                )
+            };
+            *self.ivars().local_event_monitor.borrow_mut() = local_mon;
+        }
 
-        // 3. Defer AX MenuBarAgent scan by 20ms so panel opens instantaneously without blocking!
+        // 3. Top-bar ⌘/⌥+drag tap: keep alive & update geometry/snapshot in-place!
         if arm_top_bar_drag {
-            let arm_timer = unsafe {
-                NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                    0.02,
+            let primary_h = Self::primary_screen_height(mtm);
+            let panel_rect = self.ivars().floating_panel.panel_frame();
+            let tap_exists = {
+                let tap_ref = self.ivars().option_drag_tap.borrow();
+                if let Some(tap) = tap_ref.as_ref() {
+                    tap.update_geometry(
+                        anchor.origin.x,
+                        anchor.origin.x + anchor.size.width,
+                        primary_h,
+                        panel_rect,
+                    );
+                    tap.update_snapshot(snapshot.clone());
+                    true
+                } else {
+                    false
+                }
+            };
+
+            if !tap_exists {
+                let tap = OptionDragTap::start(
                     self,
-                    sel!(onArmTopBarDragTimer:),
+                    Vec::new(),
+                    snapshot,
+                    anchor.origin.x,
+                    anchor.origin.x + anchor.size.width,
+                    primary_h,
+                    panel_rect,
+                );
+                *self.ivars().option_drag_tap.borrow_mut() = tap;
+                self.trigger_background_ax_refresh();
+            } else if trigger_initial_scan {
+                self.trigger_background_ax_refresh();
+            }
+        } else {
+            self.ivars().option_drag_tap.borrow_mut().take();
+        }
+
+        // 4. Watch auto-hiding menu bar retraction (only while panel is visible).
+        if self.ivars().menubar_watch_timer.borrow().is_none() {
+            let timer = unsafe {
+                NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                    0.25,
+                    self,
+                    sel!(onMenuBarWatchTick:),
+                    None,
+                    true,
+                )
+            };
+            *self.ivars().menubar_watch_timer.borrow_mut() = Some(timer);
+        }
+    }
+
+    /// Spawn a background thread to scan MenuBarAgent AX coordinates without blocking the UI thread.
+    fn trigger_background_ax_refresh(&self) {
+        if !accessibility::is_accessibility_trusted() {
+            return;
+        }
+        let scan_gen = self.ivars().ax_scan_generation.get().wrapping_add(1);
+        self.ivars().ax_scan_generation.set(scan_gen);
+
+        let snapshot = accessibility::snapshot_running_apps();
+        if let Some(tap) = self.ivars().option_drag_tap.borrow().as_ref() {
+            tap.update_snapshot(snapshot.clone());
+        }
+
+        let weak_ctrl = SendWeakObj(Weak::new(self));
+        std::thread::spawn(move || {
+            let items = accessibility::discover_visible_top_bar_items_from_snapshot(&snapshot);
+            let candidates: Vec<TopBarCandidate> = items
+                .into_iter()
+                .map(|it| TopBarCandidate {
+                    identity: it.identity,
+                    pid: it.pid,
+                    cg_x: it.cg_x,
+                    width: it.width,
+                })
+                .collect();
+
+            let delivery = Box::new(BgAxScanDelivery {
+                controller: weak_ctrl,
+                generation: scan_gen,
+                candidates,
+            });
+            let ctx = Box::into_raw(delivery) as *mut c_void;
+            unsafe {
+                dispatch_async_f(
+                    &_dispatch_main_q as *const c_void,
+                    ctx,
+                    apply_bg_ax_scan_on_main,
+                );
+            }
+        });
+    }
+
+    fn apply_background_ax_candidates(&self, generation: u64, candidates: Vec<TopBarCandidate>) {
+        if !self.ivars().is_open.get() || generation != self.ivars().ax_scan_generation.get() {
+            return;
+        }
+        if let Some(tap) = self.ivars().option_drag_tap.borrow().as_ref() {
+            tap.update_candidates(candidates);
+        }
+    }
+
+    /// Re-scan MenuBarAgent candidates after `MenuBarAgent`'s slide animation settles (~0.78s).
+    fn schedule_post_change_ax_refreshes(&self) {
+        self.cancel_post_change_timers();
+        if !self.ivars().is_open.get() || self.ivars().bulk_picker_open.get() {
+            return;
+        }
+        let mut timers = self.ivars().post_change_timers.borrow_mut();
+        for delay in [0.35, 1.00] {
+            let t = unsafe {
+                NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                    delay,
+                    self,
+                    sel!(onPostChangeAxRefreshTimer:),
                     None,
                     false,
                 )
             };
-            *self.ivars().ax_arm_timer.borrow_mut() = Some(arm_timer);
+            timers.push(t);
         }
+    }
 
-        // 4. Watch auto-hiding menu bar retraction (only while panel is visible).
-        let timer = unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                0.25,
-                self,
-                sel!(onMenuBarWatchTick:),
-                None,
-                true,
-            )
-        };
-        *self.ivars().menubar_watch_timer.borrow_mut() = Some(timer);
+    fn cancel_post_change_timers(&self) {
+        for t in self.ivars().post_change_timers.borrow_mut().drain(..) {
+            t.invalidate();
+        }
     }
 
     fn stop_panel_monitors(&self) {
-        if let Some(t) = self.ivars().ax_arm_timer.borrow_mut().take() {
-            t.invalidate();
-        }
+        self.cancel_post_change_timers();
         self.ivars().option_drag_tap.borrow_mut().take();
         if let Some(mon) = self.ivars().global_click_monitor.borrow_mut().take() {
             unsafe { NSEvent::removeMonitor(&mon) };

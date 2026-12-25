@@ -12,6 +12,9 @@ use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::NSObject;
 use objc2_quartz_core::CATransaction;
 
+use crate::accessibility::{self, LiveHitResult, RunningAppSnapshot};
+use crate::native_hider::{diag_log, AppIdentity};
+
 type CGEventTapProxy = *mut c_void;
 type CGEventRef = *mut c_void;
 type CFMachPortRef = *mut c_void;
@@ -191,7 +194,7 @@ impl DragGhostWindow {
 /// Snapshot of a visible top-menu-bar item for ⌘/⌥+drag hit testing.
 #[derive(Debug, Clone)]
 pub struct TopBarCandidate {
-    pub bundle_id: String,
+    pub identity: AppIdentity,
     pub pid: i32,
     pub cg_x: f64,
     pub width: f64,
@@ -214,9 +217,11 @@ struct TapContext {
     port: CFMachPortRef,
     controller: Weak<NSObject>,
     candidates: Vec<TopBarCandidate>,
+    snapshot: RunningAppSnapshot,
     toggle_cg_min_x: f64,
     toggle_cg_max_x: f64,
-    active_idx: Option<usize>,
+    active_candidate: Option<TopBarCandidate>,
+    dropped_candidate: Option<TopBarCandidate>,
     primary_screen_h: f64,
     panel_appkit_rect: CGRect,
 }
@@ -246,7 +251,7 @@ unsafe extern "C" fn top_bar_drag_callback(
         (flags & (K_CG_EVENT_FLAG_MASK_ALTERNATE | K_CG_EVENT_FLAG_MASK_COMMAND)) != 0;
 
     // Fast path: never touch normal clicks/drags when not holding ⌘/⌥ and not mid-drag.
-    if ctx.active_idx.is_none() && !modifier_held {
+    if ctx.active_candidate.is_none() && !modifier_held {
         return event;
     }
 
@@ -255,17 +260,44 @@ unsafe extern "C" fn top_bar_drag_callback(
             if loc.y <= 44.0
                 && !(loc.x >= ctx.toggle_cg_min_x - 2.0 && loc.x <= ctx.toggle_cg_max_x + 2.0)
             {
-                let hit = ctx
-                    .candidates
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, c)| c.hit_distance(loc).map(|d| (i, d)))
-                    .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-                    .map(|(i, _)| i);
+                // 1. Primary: live pixel-accurate AX hit-test right under cursor (accurate even mid-animation!)
+                let (chosen, source) =
+                    match accessibility::hit_test_top_bar_item_at(loc, &ctx.snapshot) {
+                        LiveHitResult::Hideable(item) => (
+                            Some(TopBarCandidate {
+                                identity: item.identity,
+                                pid: item.pid,
+                                cg_x: item.cg_x,
+                                width: item.width,
+                            }),
+                            "live",
+                        ),
+                        LiveHitResult::SystemOrSelf => (None, "system"),
+                        LiveHitResult::Indeterminate => {
+                            // 2. Fallback: background-refreshed cached candidates
+                            let cached = ctx
+                                .candidates
+                                .iter()
+                                .filter_map(|c| c.hit_distance(loc).map(|d| (c, d)))
+                                .min_by(|a, b| {
+                                    a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)
+                                })
+                                .map(|(c, _)| c.clone());
+                            (cached, "cache")
+                        }
+                    };
 
-                if let Some(idx) = hit {
-                    ctx.active_idx = Some(idx);
-                    let pid = ctx.candidates[idx].pid;
+                if let Some(cand) = chosen {
+                    diag_log(&format!(
+                        "drag_start ({source}): {} (bid={} pid={}) at ({:.1}, {:.1})",
+                        cand.identity.canonical_id(),
+                        cand.identity.bundle_id,
+                        cand.pid,
+                        loc.x,
+                        loc.y
+                    ));
+                    let pid = cand.pid;
+                    ctx.active_candidate = Some(cand);
                     let appkit_pt = CGPoint::new(loc.x, ctx.primary_screen_h - loc.y);
                     if let Some(ctrl) = ctx.controller.load() {
                         unsafe {
@@ -278,14 +310,21 @@ unsafe extern "C" fn top_bar_drag_callback(
                         }
                     }
                     return ptr::null_mut();
+                } else {
+                    diag_log(&format!(
+                        "drag_miss ({source}) at ({:.1}, {:.1}), cached_count={}",
+                        loc.x,
+                        loc.y,
+                        ctx.candidates.len()
+                    ));
                 }
             }
             event
         }
         K_CG_EVENT_LEFT_MOUSE_DRAGGED => {
-            if ctx.active_idx.is_some() {
+            if ctx.active_candidate.is_some() {
                 let appkit_pt = CGPoint::new(loc.x, ctx.primary_screen_h - loc.y);
-                let over_panel = point_in_expanded_rect(appkit_pt, ctx.panel_appkit_rect, 18.0);
+                let over_panel = point_in_expanded_rect(appkit_pt, ctx.panel_appkit_rect, 22.0);
                 if let Some(ctrl) = ctx.controller.load() {
                     unsafe {
                         let _: () = msg_send![
@@ -301,16 +340,25 @@ unsafe extern "C" fn top_bar_drag_callback(
             event
         }
         K_CG_EVENT_LEFT_MOUSE_UP => {
-            if let Some(idx) = ctx.active_idx.take() {
+            if let Some(cand) = ctx.active_candidate.take() {
                 let appkit_pt = CGPoint::new(loc.x, ctx.primary_screen_h - loc.y);
                 let dropped_in_panel =
-                    point_in_expanded_rect(appkit_pt, ctx.panel_appkit_rect, 20.0);
+                    point_in_expanded_rect(appkit_pt, ctx.panel_appkit_rect, 24.0);
+                diag_log(&format!(
+                    "drag_end: {} in_panel={} at ({:.1}, {:.1})",
+                    cand.identity.canonical_id(),
+                    dropped_in_panel,
+                    appkit_pt.x,
+                    appkit_pt.y
+                ));
+                if dropped_in_panel {
+                    ctx.dropped_candidate = Some(cand);
+                }
                 if let Some(ctrl) = ctx.controller.load() {
                     unsafe {
                         let _: () = msg_send![
                             &*ctrl,
-                            onTopBarOptionDragEndIndex: idx as isize,
-                            inPanel: dropped_in_panel
+                            onTopBarOptionDragEndInPanel: dropped_in_panel
                         ];
                     }
                 }
@@ -330,6 +378,7 @@ fn point_in_expanded_rect(pt: CGPoint, rect: CGRect, pad: f64) -> bool {
 }
 
 /// Active only while the floating panel is open; completely destroyed on close (0% idle CPU).
+/// Stays alive across drops/refreshes while open so there is never a dead window or tap churn.
 pub struct OptionDragTap {
     port: CFMachPortRef,
     source: CFRunLoopSourceRef,
@@ -340,21 +389,21 @@ impl OptionDragTap {
     pub fn start(
         controller: &NSObject,
         candidates: Vec<TopBarCandidate>,
+        snapshot: RunningAppSnapshot,
         toggle_cg_min_x: f64,
         toggle_cg_max_x: f64,
         primary_screen_h: f64,
         panel_appkit_rect: CGRect,
     ) -> Option<Self> {
-        if candidates.is_empty() {
-            return None;
-        }
         let ctx_ptr = Box::into_raw(Box::new(TapContext {
             port: ptr::null_mut(),
             controller: Weak::new(controller),
             candidates,
+            snapshot,
             toggle_cg_min_x,
             toggle_cg_max_x,
-            active_idx: None,
+            active_candidate: None,
+            dropped_candidate: None,
             primary_screen_h,
             panel_appkit_rect,
         }));
@@ -406,8 +455,55 @@ impl OptionDragTap {
         })
     }
 
-    pub fn candidate(&self, idx: usize) -> Option<TopBarCandidate> {
-        unsafe { (&(*self.ctx_ptr).candidates).get(idx).cloned() }
+    pub fn update_geometry(
+        &self,
+        toggle_cg_min_x: f64,
+        toggle_cg_max_x: f64,
+        primary_screen_h: f64,
+        panel_appkit_rect: CGRect,
+    ) {
+        unsafe {
+            let ctx = &mut *self.ctx_ptr;
+            ctx.toggle_cg_min_x = toggle_cg_min_x;
+            ctx.toggle_cg_max_x = toggle_cg_max_x;
+            ctx.primary_screen_h = primary_screen_h;
+            ctx.panel_appkit_rect = panel_appkit_rect;
+        }
+    }
+
+    pub fn update_snapshot(&self, snapshot: RunningAppSnapshot) {
+        unsafe {
+            (*self.ctx_ptr).snapshot = snapshot;
+        }
+    }
+
+    pub fn update_candidates(&self, candidates: Vec<TopBarCandidate>) {
+        unsafe {
+            (*self.ctx_ptr).candidates = candidates;
+        }
+    }
+
+    /// Optimistically remove any just-hidden apps from cached candidates immediately on drop
+    /// so their pre-animation slot can never be accidentally re-grabbed.
+    pub fn remove_identities(&self, ids: &[AppIdentity]) {
+        if ids.is_empty() {
+            return;
+        }
+        unsafe {
+            (*self.ctx_ptr).candidates.retain(|c| {
+                !ids.iter().any(|id| {
+                    c.identity.canonical_id() == id.canonical_id()
+                        || (!c.identity.bundle_id.is_empty()
+                            && c.identity.bundle_id == id.bundle_id)
+                        || (c.identity.executable_path.is_some()
+                            && c.identity.executable_path == id.executable_path)
+                })
+            });
+        }
+    }
+
+    pub fn take_dropped_candidate(&self) -> Option<TopBarCandidate> {
+        unsafe { (*self.ctx_ptr).dropped_candidate.take() }
     }
 }
 
